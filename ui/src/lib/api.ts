@@ -7,7 +7,24 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AgentStatus } from "./agent.svelte";
 import type { Hunk } from "./gitDiff";
 import type { ImpactShown } from "./impact";
-import type { LineComment, ReviewDraft, ThreadReply } from "./reviewComments";
+import type { ReviewDraft } from "./reviewComments";
+
+/** How the drafts go to GitHub: line comments, listed in the review's text (`folded`), or
+ *  replies in their threads; `drafts` are the ones that go. */
+export interface ReviewPlan {
+  line: number;
+  folded: number;
+  replies: number;
+  commit: string;
+  drafts: number[];
+}
+
+export interface Submitted {
+  url: string;
+  line: number;
+  folded: number;
+  replies: number;
+}
 import type { ReviewFile } from "./review";
 
 export interface Repo {
@@ -301,18 +318,18 @@ export const api = {
   conversation: (id: number) => invoke<Conversation>("pr_conversation", { id }),
   /** The conversation as it was last loaded: shown while `conversation` loads. */
   cachedConversation: (id: number) => invoke<Conversation | null>("cached_conversation", { id }),
-  // `commit`: the PR head the review shows, which the drafts' lines are from (GitHub's may be
-  // newer by now).
-  commentRanges: (id: number, paths: string[], commit: string) =>
-    invoke<[string, [number, number][]][]>("comment_ranges", { id, paths, commit }),
   /** The review's drafts, the user's and the agent's; `drafts-changed` says when they change. */
   reviewDrafts: (id: number) => invoke<ReviewDraft[]>("review_drafts", { id }),
   addDraft: (id: number, at: Omit<ReviewDraft, "id" | "text" | "author" | "edited" | "replyTo">, text: string) =>
     invoke<number>("add_draft", { id, at, text }),
   editDraft: (id: number, draft: number, text: string) => invoke<void>("edit_draft", { id, draft, text }),
   deleteDrafts: (id: number, drafts: number[]) => invoke<void>("delete_drafts", { id, drafts }),
-  submitReview: (id: number, event: string, body: string, comments: LineComment[], replies: ThreadReply[], commit: string) =>
-    invoke<string>("submit_review", { id, event, body, comments, replies, commit }),
+  /** How the drafts would go to GitHub now, for the Submit form. */
+  reviewPlan: (id: number) => invoke<ReviewPlan>("review_plan", { id }),
+  /** Submits `drafts` (as the form showed them, at the PR head `commit`) as a review, and
+   *  deletes them; the agent is told about its drafts among them. */
+  submitDrafts: (id: number, event: string, summary: string, drafts: number[], commit: string) =>
+    invoke<Submitted>("submit_drafts", { id, event, summary, drafts, commit }),
   replyComment: (id: number, commentId: number, body: string) => invoke<void>("reply_comment", { id, commentId, body }),
   postComment: (id: number, body: string) => invoke<void>("post_comment", { id, body }),
   resolveThread: (threadId: string, resolved: boolean) => invoke<void>("resolve_thread", { threadId, resolved }),

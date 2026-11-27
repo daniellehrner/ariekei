@@ -27,8 +27,9 @@ How to use it: [docs/manual.md](docs/manual.md) (user manual).
   for other people's PRs. Comments go to GitHub as a review or to the agent; right-click code
   to ask the agent about it (file, lines and code go along). On someone else's PR the agent
   drafts its review comments into the diff through Ariekei's own MCP tools: its drafts and yours
-  are cards under their lines, to edit or send back to the agent, and Submit posts them all. See
-  [docs/review.md](docs/review.md).
+  are cards under their lines (a reply also in its thread in Comments), to edit or send back to
+  the agent, and Submit posts them all, or the agent does when you ask it to; the agent is told
+  which of its drafts you submitted. See [docs/review.md](docs/review.md).
 - **Impact:** the agent's map of what the change means beyond its diff: an overview for the
   project as a whole, the code outside the diff it reaches, similar code elsewhere, and the
   paths from entry points to it. Every place is checked against the worktree and opens with its
@@ -106,7 +107,8 @@ windows never show up on your desktop or take focus, and its notifications stay 
 - `review`: Inbox sections, browsing and adding, starring and removing, Overview, Comments, review without a worktree, review order,
   n / p across files, submitting a review, a push showing up in the review, the agent's impact
   map of another author's PR (places outside the diff, Show in Review, the diff's link back,
-  Update the map), the agent's drafted review comments (edited, redrafted, submitted).
+  Update the map), the agent's drafted review comments (edited, redrafted, in their thread in
+  Comments, submitted, the agent told so), the agent submitting a review when asked.
 - `windows`: two repos, switching, a window per repo, restoring windows after a restart.
 - `lifecycle`: issue → worktree → push → its PR → merge → cleanup.
 - `task`: new task → the agent opens a PR and an issue, each an item of its own → asking the

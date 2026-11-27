@@ -466,14 +466,23 @@ or its worktree is not at the PR's head), so it can move it.
 The agent can also answer in a thread another reviewer started (it knows the unresolved threads
 from its context, and can list them all). Such a reply shows at the thread's line, its card
 saying whose thread it is and how that started (**reply in bob's thread**). It stays in that
-thread: it can be edited, asked about or deleted, not moved.
+thread: it can be edited, asked about or deleted, not moved. It also shows in that thread in
+**Comments**, with the same buttons. A reply in a thread whose code changed or went since
+(**outdated**, e.g. a line the PR no longer has) shows only there: in the list of drafts under
+the diff it says **outdated thread**, and clicking it opens its thread in Comments.
 
 - **Edit** a draft to change it in your words; it is then marked **edited by you**.
 - **Ask agent** on a card sends the agent that draft and your prompt (Ctrl+Enter), e.g. "make it
   shorter" or "is this really a bug?". The agent answers in the Terminal and changes the draft
   in place.
 - Delete the ones you do not want. **Submit to GitHub…** sends all the drafts left, the agent's
-  and yours alike, as your review, the replies in their threads; the form counts them.
+  and yours alike, as your review, the replies in their threads; the form counts them. The
+  agent is told which of its drafts went, with its next prompt (or its next use of Ariekei's
+  tools, if that comes first), so it no longer counts on them.
+- Or ask the agent to submit the review ("submit the review", "approve it with …"). It submits
+  every draft the same way, with the summary and verdict you asked for. Posting on GitHub is the
+  one thing of Ariekei's it may not do unasked: Claude Code asks you to allow it each time, in
+  its Terminal (the bar under the header says so).
 
 A draft on an older version of the file (the author pushed since) says which commit it was
 made on, and goes into the review text rather than onto a line.

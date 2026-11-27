@@ -135,6 +135,7 @@
 
   function load(current: number) {
     ui = null;
+    threadFocus = null;
     conv = null;
     convError = error = notice = null;
     since = null;
@@ -347,6 +348,16 @@
     ui.review.file = path;
     ui.tab = "review";
   }
+
+  // From the Review tab's list of drafts to a reply's thread, in Comments.
+  let threadFocus = $state<string | null>(null);
+  function showThread(thread: string) {
+    if (!ui) return;
+    threadFocus = thread;
+    ui.tab = "comments";
+  }
+  // What a draft card's Ask agent needs to know about the agent.
+  const draftAgent = $derived({ present: !!row.worktree, away: agentAway, status: row.worktree ? (agent?.status ?? row.agent ?? undefined) : undefined });
 
   // From the diff's link to the impact map's entries that follow from a line.
   function showImpact(entries: number[]) {
@@ -597,7 +608,8 @@
                 <Banner tone="warn" data-stale>Shown as GitHub last gave it: could not update it ({convError}). Ariekei tries again with the next poll.</Banner>
               </div>
             {/if}
-            {#if tab === "overview"}<Overview {conv} />{:else}<Comments {id} {conv} {since} {viewer} onchanged={changed} onshow={hasReview ? showInReview : undefined} />{/if}
+            {#if tab === "overview"}<Overview {conv} />{:else}<Comments {id} {conv} {since} {viewer} onchanged={changed} onshow={hasReview ? showInReview : undefined}
+              agent={draftAgent} focus={threadFocus} />{/if}
           {:else}
             <p class="hint">{convError ? `Could not load the ${row.kind === "pr" ? "pull request" : "issue"} from GitHub: ${convError}` : "Loading…"}</p>
           {/if}
@@ -608,7 +620,7 @@
         {:else if tab === "review"}
           <ReviewView {id} bind:view={ui.review} onchanged={changed} canSendToAgent={!!row.worktree} {agentAway}
             agentStatus={row.worktree ? (agent?.status ?? row.agent ?? undefined) : undefined}
-            onterminal={showAgent} onimpact={showImpact} {polls} />
+            onterminal={showAgent} onimpact={showImpact} onthread={showThread} {polls} />
         {/if}
       {/key}
     </div>

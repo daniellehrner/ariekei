@@ -25,6 +25,8 @@ A minimal terminal agent that reports through the hooks of `--settings` like Cla
   an "affected" entry following from the first changed line of a modified file, with a place in
   a file the change does not touch, a "similar" one and a "path" (after `clear_impact` when the
   request says so);
+- "Submit the review" (optionally "saying 'S'") submits the drafts with `submit_review`;
+- what a UserPromptSubmit hook adds to a prompt (`additionalContext`) is shown under it;
 - a line containing "ask" asks permission for a Bash command and waits;
 - `/clear` ends the conversation (SessionEnd, reason "clear") and goes on in a new one, with a
   new session id;
@@ -289,7 +291,10 @@ def map_change(base, clear, call):
 
 def turn(text, say, hook, keys, mcp=None):
     say(f"> {text}")
-    hook("UserPromptSubmit", prompt=text)
+    # Context the hook adds to the prompt, which Claude Code gives the model with it: shown.
+    added = hook("UserPromptSubmit", prompt=text).get("hookSpecificOutput", {}).get("additionalContext")
+    if added:
+        say(f"  ⎿  {added}")
     busy(0.8)  # a turn takes a moment, as the real one does
     drafting = re.search(r"draft a review comment on (\S+) line (\d+): (.+)", text, re.I)
     # The Review tab's message about one draft (lib/reviewComments.ts draftMessage).
@@ -306,6 +311,11 @@ def turn(text, say, hook, keys, mcp=None):
         return
     if mcp and redraft:
         say("⏺ " + tool(mcp, hook, "update_review_comment", {"id": int(redraft.group(1)), "body": redraft.group(2)}))
+        hook("Stop")
+        return
+    submitting = re.search(r"submit the review(?: saying '([^']+)')?", text, re.I)
+    if mcp and submitting:
+        say("⏺ " + tool(mcp, hook, "submit_review", {"event": "COMMENT", "body": submitting.group(1) or ""}))
         hook("Stop")
         return
     mapping = re.search(r"Use Ariekei's impact tools.*`git diff (\w+)\.\.\.HEAD`", text)

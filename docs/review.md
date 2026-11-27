@@ -43,8 +43,12 @@ How the review view works, and the research it is based on.
 - **Comments** are drafted in the dock under the diff and show as cards right below their lines
   (their lines keep a mark in the gutter). On someone else's PR the agent drafts its own beside
   yours, with Ariekei's tools, and its replies in other reviewers' threads; each can be edited,
-  or sent back to the agent with a prompt to redraft it. They go to GitHub as a review (line comments where GitHub accepts them) or, on your
-  own work, to the agent (not while it waits for permission).
+  or sent back to the agent with a prompt to redraft it. A draft reply also shows in its thread
+  in Comments, the only place for one whose code changed or went since (an outdated thread).
+  They go to GitHub as a review (line comments where GitHub accepts them) or, on your own work,
+  to the agent (not while it waits for permission). The agent is told with its next prompt when
+  you submitted drafts of its; asked to, it submits the review itself (`submit_review`, the one
+  tool of Ariekei's that Claude Code asks you to allow).
 
 ## Why
 

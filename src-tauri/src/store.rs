@@ -238,6 +238,11 @@ CREATE TABLE impact_entries (
 );
 CREATE INDEX impact_entries_item ON impact_entries(item_id);
 "#,
+    r#"
+-- What the item's agent is to be told with its next prompt or tool call (JSON array of
+-- texts), e.g. that the user submitted its drafts to GitHub.
+ALTER TABLE work_items ADD COLUMN agent_notes TEXT;
+"#,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1087,11 +1092,49 @@ impl Store {
         .map_err(err)
     }
 
-    /// Sets a new session id; the conversation starts unprompted.
+    /// Keeps `note` for item `id`'s agent, until `take_agent_notes`.
+    pub fn add_agent_note(&self, id: i64, note: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE work_items SET agent_notes = json_insert(COALESCE(agent_notes, '[]'), '$[#]', ?2)
+             WHERE id = ?1",
+            params![id, note],
+        )
+        .map(|_| ())
+        .map_err(err)
+    }
+
+    /// The notes kept for item `id`'s agent, oldest first; they are gone from the store.
+    pub fn take_agent_notes(&self, id: i64) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        let notes: Option<String> = conn
+            .query_row(
+                "SELECT agent_notes FROM work_items WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?
+            .flatten();
+        if notes.is_some() {
+            conn.execute(
+                "UPDATE work_items SET agent_notes = NULL WHERE id = ?1",
+                [id],
+            )
+            .map_err(err)?;
+        }
+        Ok(notes
+            .and_then(|n| serde_json::from_str(&n).ok())
+            .unwrap_or_default())
+    }
+
+    /// Sets a new session id; the conversation starts unprompted (and the notes for the one
+    /// before are for nobody now).
     pub fn set_session(&self, id: i64, session_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE work_items SET session_id = ?2, session_started = 0, transcript_path = NULL WHERE id = ?1",
+            "UPDATE work_items SET session_id = ?2, session_started = 0, transcript_path = NULL,
+             agent_notes = NULL WHERE id = ?1",
             params![id, session_id],
         )
         .map(|_| ())

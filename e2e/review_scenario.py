@@ -16,7 +16,8 @@ approving your own PR, the agent (e2e/fake_claude.py) mapping another author's c
 starts (the Impact tab: places outside the diff with their code, Show in Review on a changed
 line, the diff's link back, Update the map after a commit), and drafting review comments with
 Ariekei's tools: shown in the diff below their lines with yours, edited, redrafted on request,
-a reply in another reviewer's thread, and submitted with the review.
+a reply in another reviewer's thread (also in its thread in Comments), and submitted with the
+review, which the agent is told with its next prompt; asked to, it submits a review itself.
 
 Run it with `python3 e2e/run.py <test-app> review` (see run.py), which sets the environment.
 """
@@ -747,6 +748,13 @@ try:
     reply = ".diff [data-draft]:has([data-reply-to='T1'])"
     eventually("the agent's reply shows at its thread's line", lambda: s.js(f"return document.querySelector(\"{reply}\")?.innerText.replace(/\\s+/g, ' ') ?? ''"),
                lambda v: "reply in bob's thread" in v and "Why this change?" in v and "The old name read better" in v, timeout=60)
+    # In Comments it is in Bob's thread too, where GitHub will show it.
+    tab(s, "Comments")
+    eventually("the agent's reply shows in its thread in Comments",
+               lambda: s.js("return document.querySelector(\".thread[data-thread='T1'] [data-draft-reply]\")?.innerText.replace(/\\s+/g, ' ') ?? ''"),
+               lambda v: "The old name read better" in v, timeout=20)
+    tab(s, "Review")
+    s.wait(".review .marker", timeout=30)
     dom_click(s, "[data-open-submit]")
     s.wait_js("return !!document.querySelector('[data-preview]')", timeout=10)
     preview = s.js("return document.querySelector('[data-preview]').textContent.trim()")
@@ -761,6 +769,24 @@ try:
                lambda v: v == [("T1", "The old name read better, I agree.", "PRR_7")], timeout=10)
     check("then the review is submitted", writes()[-1].get("post") == "repos/owner/proj/pulls/43/reviews/7/events", writes()[-1])
     eventually("submitted drafts are gone", lambda: s.js("return document.querySelectorAll('[data-draft]').length"), lambda v: v == 0, timeout=10)
+
+    # The agent learns with its next prompt that its drafts went to GitHub; asked to, it
+    # submits a review itself.
+    tab(s, "Terminal")
+    s.wait(".terminal:not(.hidden) .xterm", timeout=30)
+    to_agent(s, "What happened to your drafts?")
+    eventually("the agent is told its drafts were submitted", screen,
+               lambda v: "Note from Ariekei: The user submitted their review" in v and "no longer drafts" in v, timeout=60)
+    to_agent(s, "Draft a review comment on a.txt line 10: One more thing?")
+    eventually("the agent drafts another", screen, lambda v: v.count("Drafted #") >= 2, timeout=60)
+    to_agent(s, "Submit the review saying 'From the agent.'")
+    eventually("the agent submits the review when asked", lambda: [w["body"].get("body") for w in writes() if w.get("post", "").endswith("/pulls/43/reviews")],
+               lambda v: v and v[-1] == "From the agent.", timeout=60)
+    agents_review = [w for w in writes() if w.get("post", "").endswith("/pulls/43/reviews")][-1]["body"]
+    equal("with its draft as a line comment", [(c["path"], c["line"]) for c in agents_review["comments"]], [("a.txt", 10)])
+    tab(s, "Review")
+    s.wait(".review .marker", timeout=30)
+    eventually("its drafts are gone", lambda: s.js("return document.querySelectorAll('[data-draft]').length"), lambda v: v == 0, timeout=20)
 
     # A commit on top of the map: the Impact tab says the map is behind, and Update the map
     # has the agent map the change again, at the new head.

@@ -7,8 +7,11 @@
 //! to the agent, and submits them.
 
 use crate::AppState;
+use crate::github::{LineComment, ThreadReply};
 use crate::store::{DraftAnchor, ReviewDraft, ThreadRef};
+use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub fn list(state: &AppState, id: i64) -> Result<Vec<ReviewDraft>, String> {
@@ -37,6 +40,265 @@ pub fn delete(state: &AppState, id: i64, drafts: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
+// --- submitting ----------------------------------------------------------------------
+
+/// How a review's drafts go to GitHub: line comments where GitHub takes them, the rest listed
+/// in the review's text (`folded`), replies into their threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub line: Vec<LineComment>,
+    pub folded: Vec<ReviewDraft>,
+    pub replies: Vec<ThreadReply>,
+    /// The PR's head commit the review is of.
+    pub commit: String,
+    /// The drafts submitted.
+    pub drafts: Vec<ReviewDraft>,
+}
+
+/// GitHub takes a line comment only on lines of the PR's diff at its head commit (`ranges`:
+/// its hunks with the 3 lines around them, per path). A draft made on another version of the
+/// file, or outside the hunks, goes into the review's text. A reply goes into its thread,
+/// wherever that is.
+pub fn classify(
+    drafts: Vec<ReviewDraft>,
+    commit: &str,
+    ranges: &HashMap<String, Vec<(u32, u32)>>,
+) -> Plan {
+    let mut plan = Plan {
+        line: vec![],
+        folded: vec![],
+        replies: vec![],
+        commit: commit.to_owned(),
+        drafts: vec![],
+    };
+    for d in drafts {
+        if let Some(r) = &d.reply_to {
+            plan.replies.push(ThreadReply {
+                thread: r.thread.clone(),
+                body: d.text.trim().to_owned(),
+            });
+        } else {
+            let at = &d.anchor;
+            let in_hunk = ranges.get(&at.path).is_some_and(|r| {
+                r.iter()
+                    .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
+            });
+            if at.rev.as_deref() == Some(commit) && in_hunk {
+                plan.line.push(LineComment {
+                    path: at.path.clone(),
+                    line: at.to_line,
+                    start_line: (at.from_line < at.to_line).then_some(at.from_line),
+                    side: "RIGHT".into(),
+                    body: d.text.trim().to_owned(),
+                });
+            } else {
+                plan.folded.push(d.clone());
+            }
+        }
+        plan.drafts.push(d);
+    }
+    plan
+}
+
+/// The review's text: the summary, then the drafts that could not be line comments.
+pub fn review_body(summary: &str, folded: &[ReviewDraft]) -> String {
+    let mut parts = vec![summary.trim().to_owned()];
+    if !folded.is_empty() {
+        let items: Vec<String> = folded
+            .iter()
+            .map(|d| {
+                let at = &d.anchor;
+                let lines = if at.from_line == at.to_line {
+                    at.to_line.to_string()
+                } else {
+                    format!("{}-{}", at.from_line, at.to_line)
+                };
+                format!(
+                    "- `{}:{lines}` — {}",
+                    at.path,
+                    d.text.trim().replace('\n', "\n  ")
+                )
+            })
+            .collect();
+        parts.push(items.join("\n"));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join("\n\n")
+}
+
+/// How item `id`'s drafts (`only` those, if given) would go to GitHub, at the PR's head
+/// `commit` (by default the one GitHub has now).
+pub fn plan(
+    state: &AppState,
+    id: i64,
+    only: Option<&[i64]>,
+    commit: Option<&str>,
+) -> Result<Plan, String> {
+    let item = state.store.item(id)?;
+    if item.kind != "pr" {
+        return Err("only a pull request's review goes to GitHub".into());
+    }
+    let drafts: Vec<ReviewDraft> = state
+        .store
+        .drafts(id)?
+        .into_iter()
+        .filter(|d| only.is_none_or(|ids| ids.contains(&d.id)))
+        .collect();
+    let commit = match commit.filter(|c| !c.is_empty()) {
+        Some(c) => c.to_owned(),
+        None => crate::workitem::summary(&item)?.head_sha,
+    };
+    let mut paths: Vec<String> = drafts
+        .iter()
+        .filter(|d| d.reply_to.is_none())
+        .map(|d| d.anchor.path.clone())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let ranges = if paths.is_empty() {
+        HashMap::new()
+    } else {
+        crate::workitem::comment_ranges(state, id, &paths, &commit)?
+            .into_iter()
+            .collect()
+    };
+    Ok(classify(drafts, &commit, &ranges))
+}
+
+/// What the Submit form shows before the review goes: how many drafts go where, and which.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub line: usize,
+    pub folded: usize,
+    pub replies: usize,
+    pub commit: String,
+    pub drafts: Vec<i64>,
+}
+
+pub fn preview(state: &AppState, id: i64) -> Result<Preview, String> {
+    let p = plan(state, id, None, None)?;
+    Ok(Preview {
+        line: p.line.len(),
+        folded: p.folded.len(),
+        replies: p.replies.len(),
+        drafts: p.drafts.iter().map(|d| d.id).collect(),
+        commit: p.commit,
+    })
+}
+
+/// A review submitted: where it is, and how its drafts went.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submitted {
+    pub url: String,
+    pub line: usize,
+    pub folded: usize,
+    pub replies: usize,
+}
+
+/// Submits item `id`'s drafts (`only` those, as the user's Submit form showed them; else all)
+/// to GitHub as a review of the PR at `commit` (else its head now), `summary` its text, and
+/// deletes them. Drafts of the agent's that the user submitted are noted for it (`by_agent`:
+/// it submitted them itself, and its tool's answer says so).
+pub fn submit(
+    state: &AppState,
+    id: i64,
+    event: &str,
+    summary: &str,
+    only: Option<&[i64]>,
+    commit: Option<&str>,
+    by_agent: bool,
+) -> Result<Submitted, String> {
+    let plan = plan(state, id, only, commit)?;
+    let body = review_body(summary, &plan.folded);
+    if event == "REQUEST_CHANGES"
+        && body.is_empty()
+        && plan.line.is_empty()
+        && plan.replies.is_empty()
+    {
+        return Err("To request changes, add a summary or a line comment.".into());
+    }
+    let url = crate::workitem::submit_review(
+        state,
+        id,
+        event,
+        &body,
+        &plan.line,
+        &plan.replies,
+        &plan.commit,
+    )?;
+    let ids: Vec<i64> = plan.drafts.iter().map(|d| d.id).collect();
+    // On GitHub now: drafts left behind would be submitted twice.
+    if let Err(e) = state.store.delete_drafts(id, &ids) {
+        tracing::warn!("item {id}: submitted, but its drafts stay: {e}");
+    }
+    state.events.drafts_changed(id);
+    let agents: Vec<&ReviewDraft> = plan.drafts.iter().filter(|d| d.author == "agent").collect();
+    if !by_agent && !agents.is_empty() {
+        let note = submitted_note(event, &url, &agents);
+        if let Err(e) = state.store.add_agent_note(id, &note) {
+            tracing::warn!("item {id}: could not note the submitted drafts for its agent: {e}");
+        }
+    }
+    Ok(Submitted {
+        url,
+        line: plan.line.len(),
+        folded: plan.folded.len(),
+        replies: plan.replies.len(),
+    })
+}
+
+fn event_words(event: &str) -> &'static str {
+    match event {
+        "APPROVE" => "approving it",
+        "REQUEST_CHANGES" => "requesting changes",
+        _ => "commenting",
+    }
+}
+
+/// What the agent is told when the user submitted drafts of its.
+fn submitted_note(event: &str, url: &str, agents: &[&ReviewDraft]) -> String {
+    let drafts: Vec<String> = agents
+        .iter()
+        .map(|d| match &d.reply_to {
+            Some(r) => format!(
+                "#{} (a reply in {}'s thread on {})",
+                d.id,
+                r.author,
+                place(&d.anchor)
+            ),
+            None => format!("#{} on {}", d.id, place(&d.anchor)),
+        })
+        .collect();
+    format!(
+        "The user submitted their review of this pull request to GitHub, {} ({url}), with \
+         your draft{} {}. {} on GitHub now, no longer drafts: update_review_comment and \
+         delete_review_comment no longer reach {}.",
+        event_words(event),
+        if drafts.len() == 1 { "" } else { "s" },
+        drafts.join(", "),
+        if drafts.len() == 1 {
+            "It is"
+        } else {
+            "They are"
+        },
+        if drafts.len() == 1 { "it" } else { "them" },
+    )
+}
+
+/// `answer` with what is noted for the agent in terminal `terminal` (`store::add_agent_note`)
+/// after it: it learns with the next tool call, if that comes before its next prompt.
+pub fn with_notes(state: &AppState, terminal: Option<&str>, answer: String) -> String {
+    let notes = agent_item(state, terminal)
+        .and_then(|(id, _)| state.store.take_agent_notes(id))
+        .unwrap_or_default();
+    if notes.is_empty() {
+        return answer;
+    }
+    format!("{answer}\n\nNote from Ariekei: {}", notes.join("\n\n"))
+}
+
 // --- the agent's tools ---------------------------------------------------------------
 
 /// What every agent is told about the tools (MCP `instructions`): a resumed conversation does
@@ -45,8 +307,12 @@ pub const INSTRUCTIONS: &str = "Ariekei is the review workbench the user runs yo
 user reviews a pull request someone else wrote and you draft review comments for them, add \
 each one with add_review_comment instead of only listing it in your reply, and an answer in a \
 thread someone already started with reply_to_review_thread: the user reads, edits and submits \
-the drafts to GitHub from Ariekei's Review tab. Never post review comments or replies to \
-GitHub yourself.";
+the drafts to GitHub from Ariekei's Review tab. Submit them yourself only when the user asks \
+you to, with submit_review; never post review comments or replies to GitHub any other way.";
+
+/// The tool that asks the user's permission each time (Claude Code's own prompt): it posts the
+/// review on GitHub, for everyone to see.
+pub const SUBMIT_TOOL: &str = "submit_review";
 
 /// The tools (MCP `tools/list`).
 pub fn tools() -> Value {
@@ -123,6 +389,24 @@ several.";
                 "type": "object",
                 "properties": { "id": { "type": "integer" } },
                 "required": ["id"],
+            },
+        },
+        {
+            "name": SUBMIT_TOOL,
+            "description": "Submits the review to GitHub, for everyone to see: every draft (the \
+    user's and yours) goes, line comments where GitHub takes them, the others listed in the \
+    review's text, replies in their threads; then they are no longer drafts. Only when the user \
+    asks you to submit the review; they are asked to allow it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event": {
+                        "type": "string",
+                        "enum": ["COMMENT", "APPROVE", "REQUEST_CHANGES"],
+                        "description": "COMMENT, unless the user said to approve or to request changes",
+                    },
+                    "body": { "type": "string", "description": "The review's summary (GitHub Markdown), if any" },
+                },
             },
         },
     ])
@@ -270,6 +554,31 @@ pub fn call(
                     .edit_draft(id, draft, &string(args, "body")?, false)?;
             }
             answer
+        }
+        "submit_review" => {
+            let event = match args.get("event") {
+                None | Some(Value::Null) => "COMMENT".to_owned(),
+                Some(_) => string(args, "event")?,
+            };
+            if !matches!(event.as_str(), "COMMENT" | "APPROVE" | "REQUEST_CHANGES") {
+                return Err("`event` is COMMENT, APPROVE or REQUEST_CHANGES".into());
+            }
+            let summary = match args.get("body") {
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let done = submit(state, id, &event, &summary, None, None, true)?;
+            return Ok(format!(
+                "Submitted the review to GitHub, {}: {} line comment{}, {} in its text, {} \
+                 repl{} in threads ({}). Its drafts are gone.",
+                event_words(&event),
+                done.line,
+                if done.line == 1 { "" } else { "s" },
+                done.folded,
+                done.replies,
+                if done.replies == 1 { "y" } else { "ies" },
+                done.url
+            ));
         }
         "delete_review_comment" => {
             let draft = int(args, "id")?.ok_or("`id` is missing")?.into();
@@ -658,6 +967,194 @@ mod tests {
                 .iter()
                 .all(|w| !w["post"].as_str().is_some_and(|p| p.ends_with("/events")))
         );
+    }
+
+    fn draft(id: i64, from: u32, to: u32, rev: Option<&str>, author: &str) -> ReviewDraft {
+        ReviewDraft {
+            id,
+            anchor: DraftAnchor {
+                path: "A.java".into(),
+                from_line: from,
+                to_line: to,
+                code: "x".into(),
+                rev: rev.map(str::to_owned),
+            },
+            text: " fix ".into(),
+            author: author.into(),
+            edited: false,
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn drafts_go_where_github_takes_them() {
+        let ranges = HashMap::from([("A.java".to_owned(), vec![(8, 12)])]);
+        let mut reply = draft(9, 40, 40, Some("older"), "agent");
+        reply.reply_to = Some(ThreadRef {
+            thread: "PRRT_1".into(),
+            author: "bob".into(),
+            text: "Why?".into(),
+        });
+        let mut elsewhere = draft(6, 3, 3, Some("head"), "user");
+        elsewhere.anchor.path = "B.java".into();
+        let plan = classify(
+            vec![
+                draft(1, 10, 10, Some("head"), "user"),
+                draft(2, 9, 11, Some("head"), "agent"),
+                draft(3, 10, 10, None, "user"),
+                draft(4, 10, 10, Some("older"), "user"),
+                draft(5, 11, 14, Some("head"), "user"),
+                elsewhere,
+                reply,
+            ],
+            "head",
+            &ranges,
+        );
+        let line = |l: u32, s: Option<u32>| LineComment {
+            path: "A.java".into(),
+            line: l,
+            start_line: s,
+            side: "RIGHT".into(),
+            body: "fix".into(),
+        };
+        assert_eq!(plan.line, [line(10, None), line(11, Some(9))]);
+        assert_eq!(
+            plan.folded.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [3, 4, 5, 6],
+            "another version, outside a hunk, a file not in the diff"
+        );
+        assert_eq!(
+            plan.replies,
+            [ThreadReply {
+                thread: "PRRT_1".into(),
+                body: "fix".into()
+            }]
+        );
+        assert_eq!(plan.drafts.len(), 7);
+        assert_eq!(
+            review_body("Looks good", &[draft(1, 3, 4, None, "user")]),
+            "Looks good\n\n- `A.java:3-4` — fix"
+        );
+        assert_eq!(review_body("  ", &[]), "");
+    }
+
+    #[test]
+    fn the_agent_learns_that_the_user_submitted_its_drafts_and_submits_when_asked() {
+        let app = TestApp::new();
+        let (id, wt) = app.pr_with_worktree(5, "feature");
+        write(&wt.join("c.txt"), "one\ntwo\n");
+        commit(&wt, "Add c", "me");
+        crate::testkit::git(&wt, &["push", "-q", "origin", "feature"]);
+        app.poll().unwrap();
+        app.start_agent(id);
+        let token = app.state.terminals.token(&id.to_string()).unwrap();
+        let tool = |name, args| {
+            call(&app.state, Some(&token), name, &args)
+                .map(|a| with_notes(&app.state, Some(&token), a))
+        };
+        tool(
+            "add_review_comment",
+            json!({"path": "c.txt", "line": 2, "body": "Why two?"}),
+        )
+        .unwrap();
+        let mine = add(
+            &app.state,
+            id,
+            &app.state.store.drafts(id).unwrap()[0].anchor,
+            "Agreed",
+        )
+        .unwrap();
+
+        // The user submits both: on GitHub, gone here, and noted for the agent.
+        let plan = preview(&app.state, id).unwrap();
+        assert_eq!((plan.line, plan.folded, plan.drafts.len()), (2, 0, 2));
+        let done = submit(
+            &app.state,
+            id,
+            "COMMENT",
+            "",
+            Some(&plan.drafts),
+            Some(&plan.commit),
+            false,
+        )
+        .unwrap();
+        assert_eq!(done.line, 2);
+        assert!(app.state.store.drafts(id).unwrap().is_empty());
+        let review = app
+            .writes()
+            .into_iter()
+            .rfind(|w| w["post"] == "repos/owner/proj/pulls/5/reviews")
+            .unwrap();
+        assert_eq!(review["body"]["comments"].as_array().unwrap().len(), 2);
+        // With the agent's next prompt (the hook's answer), once.
+        let prompt = crate::hooks::HookEvent {
+            hook_event_name: "UserPromptSubmit".into(),
+            session_id: "s".into(),
+            terminal: Some(token.clone()),
+            ..Default::default()
+        };
+        let told = crate::hooks::decide_for(&app.state, &prompt).unwrap();
+        let context = told["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.starts_with("Note from Ariekei: The user submitted their review")
+                && context.contains("commenting")
+                && context.contains("your draft #")
+                && context.contains("on c.txt:2")
+                && !context.contains(&format!("#{mine}")),
+            "{context}"
+        );
+        assert_eq!(
+            crate::hooks::decide_for(&app.state, &prompt),
+            None,
+            "told once"
+        );
+
+        // Or with its next tool call, if that comes first.
+        tool(
+            "add_review_comment",
+            json!({"path": "c.txt", "line": 1, "body": "One?"}),
+        )
+        .unwrap();
+        let ids: Vec<i64> = app
+            .state
+            .store
+            .drafts(id)
+            .unwrap()
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        submit(&app.state, id, "COMMENT", "", Some(&ids), None, false).unwrap();
+        let answer = tool("list_review_comments", json!({})).unwrap();
+        assert!(
+            answer.starts_with("The review has no drafts.")
+                && answer.contains("Note from Ariekei: The user submitted"),
+            "{answer}"
+        );
+
+        // Asked to, the agent submits them itself; it needs no note then.
+        tool(
+            "add_review_comment",
+            json!({"path": "c.txt", "line": 2, "body": "Two?"}),
+        )
+        .unwrap();
+        let before = app.writes().len();
+        let answer = tool(
+            "submit_review",
+            json!({"event": "COMMENT", "body": "Two questions."}),
+        )
+        .unwrap();
+        assert!(
+            answer.starts_with("Submitted the review to GitHub, commenting: 1 line comment, 0 in its text, 0 replies in threads")
+                && !answer.contains("Note from Ariekei"),
+            "{answer}"
+        );
+        let posted = &app.writes()[before];
+        assert_eq!(posted["body"]["body"], "Two questions.");
+        assert!(app.state.store.drafts(id).unwrap().is_empty());
+        assert!(app.state.store.take_agent_notes(id).unwrap().is_empty());
+        assert!(tool("submit_review", json!({"event": "MERGE"})).is_err());
     }
 
     #[test]

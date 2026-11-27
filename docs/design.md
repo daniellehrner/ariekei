@@ -126,7 +126,9 @@ told apart in grey-scale and with colour blindness:
   bordered card with a 3 px left edge in its author's hue, the author's `Mark` and name, Edit,
   Ask agent and delete. Their lines keep the author's mark in the gutter (`--diff-draft-mark`
   square for yours, a copper circle for the agent's). A card stays within the visible pane when
-  the code scrolls sideways.
+  the code scrolls sideways. A draft reply is the same card in its thread in Comments, after
+  the thread's comments; one in an outdated thread is only there, and the dock's list says
+  "outdated thread" in grey and opens it.
 - Below an 880 px diff column the diff is unified, unless chosen otherwise with `u`; an added or
   deleted file always shows as one pane.
 - Only the changed lines' gutter markers are coloured, not the whole change column.

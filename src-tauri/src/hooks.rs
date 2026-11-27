@@ -231,7 +231,8 @@ pub fn track_opened(state: &crate::AppState, links: &TaskOpened) {
 }
 
 /// Hooks settings for `claude --settings`: one http hook per event, posting to `url` with
-/// the agent's terminal in a header. Ariekei's own tools (`mcp`) need no permission.
+/// the agent's terminal in a header. Ariekei's own tools (`mcp`) need no permission, except
+/// the one that posts the review on GitHub (`drafts::SUBMIT_TOOL`): Claude Code asks the user.
 fn settings_json(url: &str) -> serde_json::Value {
     let hook = serde_json::json!([{ "hooks": [{
         "type": "http",
@@ -246,8 +247,20 @@ fn settings_json(url: &str) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "hooks": hooks,
-        "permissions": { "allow": [format!("mcp__{}", crate::mcp::SERVER)] },
+        "permissions": { "allow": allowed_tools() },
     })
+}
+
+/// Ariekei's tools the agent may use without asking (`mcp__<server>__<tool>`).
+fn allowed_tools() -> Vec<String> {
+    [crate::drafts::tools(), crate::impact::tools()]
+        .iter()
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+        .filter_map(|t| t["name"].as_str())
+        .filter(|name| *name != crate::drafts::SUBMIT_TOOL)
+        .map(|name| format!("mcp__{}__{name}", crate::mcp::SERVER))
+        .collect()
 }
 
 pub struct HookServer {
@@ -406,14 +419,33 @@ fn handle(
     Ok(event)
 }
 
-/// What Claude Code gets for a PreToolUse event (`HookServer::start_deciding`): a refusal of a
-/// shell command of a private mirror's agent that would take its work elsewhere
-/// (`mirror::refusal`), with the reason, which the agent sees.
+/// What Claude Code gets for an event (`HookServer::start_deciding`), if anything.
 pub fn decide(app: &AppHandle, event: &HookEvent) -> Option<serde_json::Value> {
+    decide_for(&*app.try_state::<crate::AppState>()?, event)
+}
+
+/// For a prompt, what is noted for the agent (`store::add_agent_note`), as context that
+/// comes with it; for a PreToolUse event, a refusal of a shell command of a private mirror's
+/// agent that would take its work elsewhere (`mirror::refusal`), with the reason, which the
+/// agent sees.
+pub(crate) fn decide_for(state: &crate::AppState, event: &HookEvent) -> Option<serde_json::Value> {
+    if event.hook_event_name == "UserPromptSubmit" {
+        let key = state
+            .terminals
+            .key_for(event.terminal.as_deref(), &event.session_id)?;
+        let notes = state.store.take_agent_notes(key.parse().ok()?).ok()?;
+        return (!notes.is_empty()).then(|| {
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": format!("Note from Ariekei: {}", notes.join("\n\n")),
+                }
+            })
+        });
+    }
     if event.hook_event_name != "PreToolUse" || event.tool_name.as_deref() != Some("Bash") {
         return None;
     }
-    let state = app.try_state::<crate::AppState>()?;
     let command = event.tool_input.as_ref()?["command"].as_str()?;
     let key = state
         .terminals
@@ -708,6 +740,21 @@ mod tests {
             rx.try_recv().is_err(),
             "the rejected request must not produce an event"
         );
+    }
+
+    #[test]
+    fn the_agent_asks_before_it_posts_a_review_and_not_for_the_rest() {
+        let settings = settings_json("http://127.0.0.1:1/h");
+        let allowed: Vec<&str> = settings["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(allowed.contains(&"mcp__ariekei__add_review_comment"));
+        assert!(allowed.contains(&"mcp__ariekei__add_impact"));
+        assert!(!allowed.contains(&"mcp__ariekei__submit_review"));
+        assert!(!allowed.contains(&"mcp__ariekei"), "not the whole server");
     }
 
     #[test]

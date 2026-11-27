@@ -547,19 +547,6 @@ fn cached_conversation(state: State<'_, AppState>, id: i64) -> Res<Option<serde_
     workitem::cached_conversation(&state, id)
 }
 
-#[tauri::command]
-async fn comment_ranges(
-    app: tauri::AppHandle,
-    id: i64,
-    paths: Vec<String>,
-    commit: String,
-) -> Res<workitem::CommentRanges> {
-    blocking(app, move |s| {
-        workitem::comment_ranges(s, id, &paths, &commit)
-    })
-    .await
-}
-
 /// The review's drafts, the user's and its agent's (`drafts`).
 #[tauri::command]
 fn review_drafts(state: State<'_, AppState>, id: i64) -> Res<Vec<store::ReviewDraft>> {
@@ -636,18 +623,25 @@ async fn agent_worktree_task(app: tauri::AppHandle, id: i64, worktree: i64) -> R
     blocking(app, move |s| agent_worktrees::make_task(s, id, worktree)).await
 }
 
+/// How the review's drafts would go to GitHub (`drafts::preview`), for the Submit form.
 #[tauri::command]
-async fn submit_review(
+async fn review_plan(app: tauri::AppHandle, id: i64) -> Res<drafts::Preview> {
+    blocking(app, move |s| drafts::preview(s, id)).await
+}
+
+/// Submits `drafts` (as the form showed them, at the PR's head `commit`) as a review with
+/// `summary`, and deletes them.
+#[tauri::command]
+async fn submit_drafts(
     app: tauri::AppHandle,
     id: i64,
     event: String,
-    body: String,
-    comments: Vec<github::LineComment>,
-    replies: Vec<github::ThreadReply>,
+    summary: String,
+    drafts: Vec<i64>,
     commit: String,
-) -> Res<String> {
+) -> Res<drafts::Submitted> {
     blocking(app, move |s| {
-        workitem::submit_review(s, id, &event, &body, &comments, &replies, &commit)
+        drafts::submit(s, id, &event, &summary, Some(&drafts), Some(&commit), false)
     })
     .await
 }
@@ -867,11 +861,12 @@ pub fn run() {
                     let state = handle
                         .try_state::<AppState>()
                         .ok_or("Ariekei is still starting")?;
-                    if impact::handles(tool) {
+                    let answer = if impact::handles(tool) {
                         impact::call(&state, terminal, tool, args)
                     } else {
                         drafts::call(&state, terminal, tool, args)
-                    }
+                    }?;
+                    Ok(drafts::with_notes(&state, terminal, answer))
                 },
             )
             .inspect_err(|e| tracing::warn!("the agents' tools are unavailable: {e}"))
@@ -998,7 +993,6 @@ pub fn run() {
             create_task,
             pr_conversation,
             cached_conversation,
-            comment_ranges,
             review_drafts,
             add_draft,
             impact_map,
@@ -1009,7 +1003,8 @@ pub fn run() {
             agent_worktrees,
             remove_agent_worktree,
             agent_worktree_task,
-            submit_review,
+            review_plan,
+            submit_drafts,
             reply_comment,
             post_comment,
             resolve_thread,

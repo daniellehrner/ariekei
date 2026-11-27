@@ -47,7 +47,7 @@
   import Segmented from "./controls/Segmented.svelte";
   import Spinner from "./controls/Spinner.svelte";
   import Toggle from "./controls/Toggle.svelte";
-  import { api, type ReviewState } from "./lib/api";
+  import { api, type ReviewPlan, type ReviewState } from "./lib/api";
   import { ariekeiHighlight, ariekeiTheme } from "./lib/codemirrorTheme";
   import { currentChange } from "./lib/currentChange";
   import { draftCards, setDraftCards, type CardActions } from "./lib/draftCards";
@@ -67,17 +67,13 @@
   import { flatten, neighbourFile, nextChange, rangeOf, scopeOf, sections, whatMoved, type ReviewFile } from "./lib/review";
   import {
     askMessage,
-    classify,
     draftLines as linesOf,
     draftMessage,
     feedbackMessage,
+    inDiff,
     refLines,
-    reviewBody,
     type CodeRef,
-    type LineComment,
-    type Ranges,
     type ReviewDraft,
-    type ThreadReply,
   } from "./lib/reviewComments";
 
   let {
@@ -89,6 +85,7 @@
     agentStatus,
     onterminal,
     onimpact,
+    onthread,
     polls = 0,
   }: {
     id: number;
@@ -103,6 +100,9 @@
     onterminal?: () => void;
     /// Shows these entries of the impact map (the Impact tab), from the diff's link to them.
     onimpact?: (entries: number[]) => void;
+    /// Shows a review thread in the Comments tab (where a draft reply that is not in the diff
+    /// is).
+    onthread?: (thread: string) => void;
     /// Counts the polls of the item's repo: after each, GitHub may have newer (see `check`).
     polls?: number;
   } = $props();
@@ -186,7 +186,7 @@
   let summary = $state("");
   // What goes where, and the commit it goes to: the PR head the drafts were made on; `drafts`
   // are the ones submitted (deleted once they are on GitHub).
-  let preview: { line: LineComment[]; body: DraftComment[]; replies: ThreadReply[]; commit: string; drafts: number[] } | null = $state(null);
+  let preview: ReviewPlan | null = $state(null);
   let busy = $state(false);
 
   // The draft comments, the user's and the agent's (it drafts them with Ariekei's tools),
@@ -513,7 +513,7 @@
   function placeDrafts() {
     const v = newSide();
     if (!v) return;
-    const here = drafts.filter((c) => c.path === view.file);
+    const here = view.file ? drafts.filter((c) => inDiff(c, [view.file!])) : [];
     v.dispatch({ effects: [setDraftLines.of(draftLines(here)), setDraftCards.of({ drafts: here, shownRev, actions: cardActions })] });
   }
   $effect(() => {
@@ -523,8 +523,10 @@
     untrack(placeDrafts);
   });
 
-  // From the dock's list: its file, and its card in the middle.
+  // From the dock's list: its file, and its card in the middle; a reply that is not in the diff
+  // is in its thread, in Comments.
   function goToDraft(d: ReviewDraft) {
+    if (d.replyTo && !inDiff(d, filePaths) && onthread) return onthread(d.replyTo.thread);
     if (view.file === d.path) return scrollToDraft(d);
     goingTo = d.id;
     view.file = d.path;
@@ -818,11 +820,7 @@
     preview = null;
     if (review.own) event = "COMMENT";
     try {
-      const all = drafts;
-      const paths = [...new Set(all.filter((c) => !c.replyTo).map((c) => c.path))];
-      const commit = review.prHead;
-      const ranges: Ranges = Object.fromEntries(await api.commentRanges(id, paths, commit));
-      preview = { ...classify(all, commit, ranges), commit, drafts: all.map((d) => d.id) };
+      preview = await api.reviewPlan(id);
     } catch (e) {
       error = String(e);
     }
@@ -833,15 +831,11 @@
     if (!preview) return;
     busy = true;
     try {
-      const body = reviewBody(summary, preview.body);
-      const { line, replies } = preview;
-      if (event === "REQUEST_CHANGES" && !body && !line.length && !replies.length) throw new Error("To request changes, add a summary or a line comment.");
-      const url = await api.submitReview(id, event, body, line, replies, preview.commit);
+      // The drafts the form showed: those added meanwhile (the agent may still be at it) stay.
+      const done = await api.submitDrafts(id, event, summary, preview.drafts, preview.commit);
       const what = { COMMENT: "Review submitted", APPROVE: "Approved", REQUEST_CHANGES: "Changes requested" }[event];
-      const inThreads = replies.length ? ` and ${replies.length} repl${replies.length === 1 ? "y" : "ies"} in threads` : "";
-      say(`${what} on GitHub with ${line.length} line comment${line.length === 1 ? "" : "s"}${inThreads}.`, url || null);
-      // Drafts added meanwhile (the agent may still be at it) stay.
-      await api.deleteDrafts(id, preview.drafts).catch((e) => (error = `Submitted, but the drafts stay: ${e}`));
+      const inThreads = done.replies ? ` and ${done.replies} repl${done.replies === 1 ? "y" : "ies"} in threads` : "";
+      say(`${what} on GitHub with ${done.line} line comment${done.line === 1 ? "" : "s"}${inThreads}.`, done.url || null);
       await loadDrafts();
       summary = "";
       submitting = false;
@@ -899,6 +893,7 @@
 
   const short = (sha: string) => sha.slice(0, 8);
   // The files with drafts, and whose: yours wins the mark.
+  const filePaths = $derived(files.map((f) => f.path));
   const withDrafts = $derived(
     drafts.reduce((m, d) => m.set(d.path, m.get(d.path) === "you" || d.author === "user" ? "you" : "agent"), new Map<string, "you" | "agent">()),
   );
@@ -1110,11 +1105,15 @@
             <div class="drafts-head"><span class="label-caps">Draft comments</span><span class="count">{drafts.length}</span></div>
             <ul data-drafts>
               {#each drafts as c (c.id)}
+                {@const away = !inDiff(c, filePaths)}
                 <li data-draft-row={c.id}>
                   <Mark who={c.author === "agent" ? "agent" : "you"} />
-                  <button class="goto" onclick={() => goToDraft(c)} title="Show it in {c.path}">
+                  <button class="goto" onclick={() => goToDraft(c)}
+                    title={away && c.replyTo ? `Show it in ${c.replyTo.author}'s thread, in Comments: the code it is about is not in this diff` : `Show it in ${c.path}`}
+                    data-draft-away={away || undefined}>
                     <code class:agent={c.author === "agent"}>{nameOf(c.path)}:{linesOf(c)}</code>
                     {#if c.replyTo}<span class="reply-to" title="A reply in {c.replyTo.author}'s thread">↩ {c.replyTo.author}</span>{/if}
+                    {#if away}<span class="away">{c.replyTo ? (c.rev === null ? "outdated thread" : "in Comments") : "not in this diff"}</span>{/if}
                     <span class="text">{c.text}</span>
                   </button>
                   <IconButton icon="trash" label="Remove draft" size={22} onclick={() => cardActions.remove(c).catch((e) => (error = String(e)))} />
@@ -1177,7 +1176,7 @@
     {#if review?.own}<p class="own">Your own PR: you can only comment.</p>{/if}
     {#if preview}
       <p class="preview" data-preview>
-        {preview.line.length} as line comment{preview.line.length === 1 ? "" : "s"} on the PR diff{#if preview.replies.length}; {preview.replies.length} as repl{preview.replies.length === 1 ? "y" : "ies"} in {preview.replies.length === 1 ? "its thread" : "their threads"}{/if}{#if preview.body.length}; {preview.body.length} in the review text (not on lines of the PR diff at its head commit){/if}.
+        {preview.line} as line comment{preview.line === 1 ? "" : "s"} on the PR diff{#if preview.replies}; {preview.replies} as repl{preview.replies === 1 ? "y" : "ies"} in {preview.replies === 1 ? "its thread" : "their threads"}{/if}{#if preview.folded}; {preview.folded} in the review text (not on lines of the PR diff at its head commit){/if}.
       </p>
     {/if}
     <div class="submit-actions">
@@ -1336,7 +1335,7 @@
   }
   .drafts li code { flex: none; font-size: var(--fs-code-inline); color: var(--you-strong); }
   .drafts li code.agent { color: var(--agent-strong); }
-  .drafts li .reply-to { flex: none; color: var(--text-muted); white-space: nowrap; }
+  .drafts li .reply-to, .drafts li .away { flex: none; color: var(--text-muted); white-space: nowrap; }
   .drafts li .text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4) var(--sp-4) var(--sp-6); }
   .waits { flex: 1; min-width: 0; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

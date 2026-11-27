@@ -1,9 +1,9 @@
 // Copyright contributors to Ariekei.
 // SPDX-License-Identifier: Apache-2.0
 
-// Draft review comments and where they can go: GitHub (as line comments when possible)
-// or the agent. The user drafts them in the Review tab; the item's agent with Ariekei's tools
-// (src-tauri/src/drafts.rs).
+// Draft review comments and where they can go: GitHub (as line comments when possible; which
+// ones is src-tauri/src/drafts.rs's to say) or the agent. The user drafts them in the Review
+// tab; the item's agent with Ariekei's tools (src-tauri/src/drafts.rs).
 
 export interface DraftComment {
   path: string;
@@ -41,60 +41,14 @@ export function draftMessage(d: ReviewDraft, prompt: string): string {
   return `About ${what} on ${d.path}:${draftLines(d)} (${by}):\n\n${quote}\n\n${prompt.trim()}\n\nIf it should change, change it with update_review_comment.`;
 }
 
-export interface LineComment {
-  path: string;
-  line: number;
-  start_line?: number;
-  side: "RIGHT";
-  body: string;
+/** Whether draft `d` shows in the diff of `files`: a reply in a thread whose code changed since
+ *  (outdated: kept with no commit, its lines of an older version) shows in its thread, in the
+ *  Comments tab, and so does any draft on a file the diff does not have. */
+export function inDiff(d: ReviewDraft, files: readonly string[]): boolean {
+  return !(d.replyTo && d.rev === null) && files.includes(d.path);
 }
-
-// A reply in an existing thread, as submitted with the review.
-export interface ThreadReply {
-  thread: string;
-  body: string;
-}
-
-export type Ranges = Record<string, [number, number][]>;
 
 const lines = (c: DraftComment) => (c.fromLine === c.toLine ? `${c.fromLine}` : `${c.fromLine}-${c.toLine}`);
-
-// GitHub takes a line comment only on lines of the PR diff at its head commit. A draft
-// made on another version of the file, or outside the diff's hunks, goes into the body.
-// A reply goes into its thread, wherever that is.
-export function classify(comments: (DraftComment & { replyTo?: ThreadRef | null })[], prHead: string, ranges: Ranges) {
-  const line: LineComment[] = [];
-  const body: DraftComment[] = [];
-  const replies: ThreadReply[] = [];
-  for (const c of comments) {
-    if (c.replyTo) {
-      replies.push({ thread: c.replyTo.thread, body: c.text.trim() });
-      continue;
-    }
-    const inHunk = (ranges[c.path] ?? []).some(([a, b]) => c.fromLine >= a && c.toLine <= b);
-    if (c.rev === prHead && inHunk) {
-      line.push({
-        path: c.path,
-        line: c.toLine,
-        ...(c.fromLine < c.toLine ? { start_line: c.fromLine } : {}),
-        side: "RIGHT",
-        body: c.text.trim(),
-      });
-    } else {
-      body.push(c);
-    }
-  }
-  return { line, body, replies };
-}
-
-export function reviewBody(summary: string, folded: DraftComment[]): string {
-  const parts = [summary.trim()];
-  if (folded.length) {
-    const items = folded.map((c) => `- \`${c.path}:${lines(c)}\` — ${c.text.trim().replaceAll("\n", "\n  ")}`);
-    parts.push(items.join("\n"));
-  }
-  return parts.filter(Boolean).join("\n\n");
-}
 
 export function feedbackMessage(comments: (DraftComment & { replyTo?: ThreadRef | null })[]): string {
   const items = comments.map((c, i) => {

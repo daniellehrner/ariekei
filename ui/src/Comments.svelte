@@ -2,6 +2,9 @@
      SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
+  import { listen } from "@tauri-apps/api/event";
+  import { tick, untrack } from "svelte";
+  import DraftCard from "./DraftCard.svelte";
   import Button from "./controls/Button.svelte";
   import Icon from "./controls/Icon.svelte";
   import Pill from "./controls/Pill.svelte";
@@ -9,6 +12,8 @@
   import { byLatest, isNew, replyFirst, threadHasNew } from "./lib/conversation";
   import { hunkTail } from "./lib/hunk";
   import { externalLinks, sanitize } from "./lib/html";
+  import type { CardActions } from "./lib/draftCards";
+  import { draftMessage, type ReviewDraft } from "./lib/reviewComments";
 
   let {
     id,
@@ -17,6 +22,8 @@
     viewer,
     onchanged,
     onshow,
+    agent,
+    focus = null,
   }: {
     id: number;
     conv: Conversation;
@@ -26,7 +33,57 @@
     onchanged: () => void;
     // `line`: of the PR's version at its head (none for an outdated thread).
     onshow?: (path: string, line: number | null) => void;
+    // The item's agent, for the draft replies' Ask agent (as in the diff).
+    agent: CardActions["agent"];
+    // A thread to scroll to (from the Review tab's list of drafts).
+    focus?: string | null;
   } = $props();
+
+  // Draft replies show in their threads, the user's and the agent's: also those the diff cannot
+  // show (the code they are about changed or went since).
+  let drafts = $state.raw<ReviewDraft[]>([]);
+  async function loadDrafts() {
+    try {
+      drafts = await api.reviewDrafts(id);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  $effect(() => {
+    void id;
+    untrack(loadDrafts);
+    const unlisten = listen<number>("drafts-changed", (e) => e.payload === id && loadDrafts());
+    return () => void unlisten.then((f) => f());
+  });
+  const replies = (t: Thread) => drafts.filter((d) => d.replyTo?.thread === t.id);
+  const actions: CardActions = {
+    edit: async (d, text) => {
+      await api.editDraft(id, d.id, text);
+      await loadDrafts();
+    },
+    remove: async (d) => {
+      await api.deleteDrafts(id, [d.id]);
+      await loadDrafts();
+    },
+    // The agent changes the draft with its tools, if it should.
+    ask: async (d, prompt) => {
+      await api.agentSend(id, draftMessage(d, prompt));
+    },
+    get agent() {
+      return agent;
+    },
+  };
+
+  $effect(() => {
+    if (!focus) return;
+    const thread = focus;
+    // A resolved one is folded: unfolded first.
+    untrack(async () => {
+      if (conv.threads.some((t) => t.id === thread && t.resolved) && !opened.includes(thread)) opened = [...opened, thread];
+      await tick();
+      document.querySelector(`.thread[data-thread="${thread}"]`)?.scrollIntoView({ block: "center" });
+    });
+  });
 
   let replyTo: string | null = $state(null);
   let replyText = $state("");
@@ -123,6 +180,9 @@
       <pre class="hunk">{#each lines as l}<span class="l {l.kind}"><span class="n">{l.number ?? ""}</span>{l.text}</span>{/each}</pre>
     {/if}
     {@render comments(t)}
+    {#each replies(t) as d (d.id)}
+      <div class="draft-reply" data-draft-reply={d.id}><DraftCard draft={d} elsewhere={false} {actions} /></div>
+    {/each}
     {#if replyTo === t.id}
       <div class="compose reply">
         <textarea bind:value={replyText} rows="3" placeholder="Reply — Markdown supported"></textarea>
@@ -212,6 +272,8 @@
   }
   h2.conversation { margin-top: var(--sp-6); }
   .thread { border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; background: var(--surface-raised); }
+  /* A draft reply, before it goes with the review: the same card as in the diff. */
+  .draft-reply { padding: var(--sp-3) var(--sp-5) 0; }
   .thread header {
     display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-3) var(--sp-5);
     background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: var(--fs-12); color: var(--text-muted);

@@ -3,43 +3,20 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { askMessage, classify, draftMessage, feedbackMessage, MAX_ASK_LINES, reviewBody, type CodeRef, type DraftComment, type ReviewDraft } from "./reviewComments.ts";
+import { askMessage, draftMessage, feedbackMessage, inDiff, MAX_ASK_LINES, type CodeRef, type DraftComment, type ReviewDraft } from "./reviewComments.ts";
 
 const draft = (over: Partial<DraftComment>): DraftComment => ({
   path: "A.java", fromLine: 10, toLine: 10, code: "x", text: "fix", rev: "head", ...over,
 });
 
-test("comments on the PR head inside a hunk become line comments", () => {
-  const { line, body } = classify([draft({}), draft({ fromLine: 9, toLine: 11 })], "head", { "A.java": [[8, 12]] });
-  assert.deepEqual(line, [
-    { path: "A.java", line: 10, side: "RIGHT", body: "fix" },
-    { path: "A.java", line: 11, start_line: 9, side: "RIGHT", body: "fix" },
-  ]);
-  assert.equal(body.length, 0);
-});
-
-test("other versions, lines outside the diff and unknown files go into the body", () => {
-  const ranges = { "A.java": [[8, 12]] as [number, number][] };
-  const { line, body } = classify(
-    [draft({ rev: null }), draft({ rev: "older" }), draft({ fromLine: 20, toLine: 20 }), draft({ fromLine: 11, toLine: 14 }), draft({ path: "B.java" })],
-    "head",
-    ranges,
-  );
-  assert.equal(line.length, 0);
-  assert.equal(body.length, 5);
-});
-
-test("a reply goes into its thread, wherever its lines are", () => {
-  const reply = { ...draft({ rev: "older", fromLine: 40, toLine: 40, text: " Agreed. " }), replyTo: { thread: "PRRT_1", author: "bob", text: "Why?" } };
-  const { line, body, replies } = classify([draft({}), reply], "head", { "A.java": [[8, 12]] });
-  assert.equal(line.length, 1);
-  assert.equal(body.length, 0);
-  assert.deepEqual(replies, [{ thread: "PRRT_1", body: "Agreed." }]);
-});
-
-test("the review body lists folded comments after the summary", () => {
-  assert.equal(reviewBody("Looks good", [draft({ fromLine: 3, toLine: 4, text: "nit" })]), "Looks good\n\n- `A.java:3-4` — nit");
-  assert.equal(reviewBody("  ", []), "");
+test("a draft shows in the diff of its file, but not a reply in an outdated thread", () => {
+  const d: ReviewDraft = { id: 1, path: "A.java", fromLine: 3, toLine: 3, code: "x", text: "?", rev: "head", author: "agent", edited: false, replyTo: null };
+  const reply = { ...d, replyTo: { thread: "PRRT_1", author: "bob", text: "Why?" } };
+  assert.equal(inDiff(d, ["A.java"]), true);
+  assert.equal(inDiff(d, ["B.java"]), false, "its file is not in the diff");
+  assert.equal(inDiff({ ...d, rev: null }, ["A.java"]), true, "the user's, on uncommitted changes");
+  assert.equal(inDiff(reply, ["A.java"]), true, "a reply in a current thread, at its line");
+  assert.equal(inDiff({ ...reply, rev: null }, ["A.java"]), false, "the thread's code changed since");
 });
 
 test("feedback for the agent quotes each comment's code and location", () => {
