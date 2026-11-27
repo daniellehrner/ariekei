@@ -55,15 +55,20 @@ pub struct Plan {
     pub drafts: Vec<ReviewDraft>,
 }
 
+/// Line ranges GitHub takes line comments on, per path, on each side of the diff
+/// (`workitem::comment_ranges`).
+#[derive(Debug, Clone, Default)]
+pub struct Ranges {
+    pub new: HashMap<String, Vec<(u32, u32)>>,
+    pub old: HashMap<String, Vec<(u32, u32)>>,
+}
+
 /// GitHub takes a line comment only on lines of the PR's diff at its head commit (`ranges`:
-/// its hunks with the 3 lines around them, per path). A draft made on another version of the
-/// file, or outside the hunks, goes into the review's text. A reply goes into its thread,
-/// wherever that is.
-pub fn classify(
-    drafts: Vec<ReviewDraft>,
-    commit: &str,
-    ranges: &HashMap<String, Vec<(u32, u32)>>,
-) -> Plan {
+/// its hunks with the 3 lines around them): on the new side at `commit`, on the old side at
+/// `base` (the version before the change), as LEFT comments. A draft made on another version
+/// of the file, or outside the hunks, goes into the review's text. A reply goes into its
+/// thread, wherever that is.
+pub fn classify(drafts: Vec<ReviewDraft>, commit: &str, base: &str, ranges: &Ranges) -> Plan {
     let mut plan = Plan {
         line: vec![],
         folded: vec![],
@@ -79,16 +84,20 @@ pub fn classify(
             });
         } else {
             let at = &d.anchor;
+            let (side, version, ranges) = match at.old() {
+                true => ("LEFT", base, &ranges.old),
+                false => ("RIGHT", commit, &ranges.new),
+            };
             let in_hunk = ranges.get(&at.path).is_some_and(|r| {
                 r.iter()
                     .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
             });
-            if at.rev.as_deref() == Some(commit) && in_hunk {
+            if at.rev.as_deref() == Some(version) && in_hunk {
                 plan.line.push(LineComment {
                     path: at.path.clone(),
                     line: at.to_line,
                     start_line: (at.from_line < at.to_line).then_some(at.from_line),
-                    side: "RIGHT".into(),
+                    side: side.into(),
                     body: d.text.trim().to_owned(),
                 });
             } else {
@@ -114,8 +123,9 @@ pub fn review_body(summary: &str, folded: &[ReviewDraft]) -> String {
                     format!("{}-{}", at.from_line, at.to_line)
                 };
                 format!(
-                    "- `{}:{lines}` — {}",
+                    "- `{}:{lines}`{} — {}",
                     at.path,
+                    if at.old() { " (before the change)" } else { "" },
                     d.text.trim().replace('\n', "\n  ")
                 )
             })
@@ -148,21 +158,37 @@ pub fn plan(
         Some(c) => c.to_owned(),
         None => crate::workitem::summary(&item)?.head_sha,
     };
-    let mut paths: Vec<String> = drafts
-        .iter()
-        .filter(|d| d.reply_to.is_none())
-        .map(|d| d.anchor.path.clone())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    let ranges = if paths.is_empty() {
-        HashMap::new()
-    } else {
-        crate::workitem::comment_ranges(state, id, &paths, &commit)?
-            .into_iter()
-            .collect()
+    let paths = |old: bool| {
+        let mut paths: Vec<String> = drafts
+            .iter()
+            .filter(|d| d.reply_to.is_none() && d.anchor.old() == old)
+            .map(|d| d.anchor.path.clone())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
     };
-    Ok(classify(drafts, &commit, &ranges))
+    let ranges_of = |old: bool| -> Result<HashMap<String, Vec<(u32, u32)>>, String> {
+        let paths = paths(old);
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(
+            crate::workitem::comment_ranges(state, id, &paths, &commit, old)?
+                .into_iter()
+                .collect(),
+        )
+    };
+    let ranges = Ranges {
+        new: ranges_of(false)?,
+        old: ranges_of(true)?,
+    };
+    let base = if ranges.old.is_empty() {
+        String::new()
+    } else {
+        crate::workitem::review_range(state, id)?.1
+    };
+    Ok(classify(drafts, &commit, &base, &ranges))
 }
 
 /// What the Submit form shows before the review goes: how many drafts go where, and which.
@@ -317,8 +343,14 @@ pub const SUBMIT_TOOL: &str = "submit_review";
 /// The tools (MCP `tools/list`).
 pub fn tools() -> Value {
     let lines = "Line numbers are those of the file as committed at the worktree's HEAD (the PR's \
-new version): `line` is the last line commented on, `start_line` the first one when it is \
-several.";
+new version), or with `side` \"old\" those of the file before the change, at the PR's base \
+(for lines the PR deletes): `line` is the last line commented on, `start_line` the first one \
+when it is several.";
+    let side = json!({
+        "type": "string",
+        "enum": ["new", "old"],
+        "description": "\"old\": lines the PR deletes (or the ones around them), numbered as in the file before the change. \"new\" (the default): the PR's version.",
+    });
     json!([
         {
             "name": "add_review_comment",
@@ -334,6 +366,7 @@ several.";
                     "path": { "type": "string", "description": "The file, relative to the repository's root" },
                     "line": { "type": "integer", "minimum": 1 },
                     "start_line": { "type": "integer", "minimum": 1 },
+                    "side": side,
                     "body": { "type": "string", "description": "The comment (GitHub Markdown)" },
                 },
                 "required": ["path", "line", "body"],
@@ -378,6 +411,7 @@ several.";
                     "path": { "type": "string", "description": "Another file (with `line`)" },
                     "line": { "type": "integer", "minimum": 1 },
                     "start_line": { "type": "integer", "minimum": 1 },
+                    "side": side,
                 },
                 "required": ["id"],
             },
@@ -428,7 +462,7 @@ pub fn call(
         .ok_or("Review comments can be drafted only in a pull request's worktree")?;
     let answer = match name {
         "add_review_comment" => {
-            let at = anchor(&dir, &string(args, "path")?, args)?;
+            let at = anchor(state, id, &dir, &string(args, "path")?, args, false)?;
             let text = string(args, "body")?;
             let draft = state.store.add_draft(id, &at, &text, "agent", None)?;
             format!(
@@ -529,7 +563,7 @@ pub fn call(
                 .find(|d| d.id == draft)
                 .ok_or(format!("There is no draft #{draft}"))?;
             let mut answer = format!("Changed #{draft}.");
-            let moves = ["line", "path", "start_line"]
+            let moves = ["line", "path", "start_line", "side"]
                 .iter()
                 .any(|k| args.get(k).is_some());
             if moves && current.reply_to.is_some() {
@@ -540,12 +574,15 @@ pub fn call(
             if args.get("line").is_some() {
                 let path = match args.get("path") {
                     Some(_) => string(args, "path")?,
-                    None => current.anchor.path,
+                    None => current.anchor.path.clone(),
                 };
-                let at = anchor(&dir, &path, args)?;
+                let at = anchor(state, id, &dir, &path, args, current.anchor.old())?;
                 state.store.move_draft(id, draft, &at)?;
                 answer = format!("Moved #{draft} to {}.{}", place(&at), note(state, id, &at));
-            } else if args.get("path").is_some() || args.get("start_line").is_some() {
+            } else if ["path", "start_line", "side"]
+                .iter()
+                .any(|k| args.get(k).is_some())
+            {
                 return Err("Give `line` too, to move the draft".into());
             }
             if args.get("body").is_some() {
@@ -625,32 +662,63 @@ pub(crate) fn int(args: &Value, key: &str) -> Result<Option<u32>, String> {
     }
 }
 
-/// `path:3` or `path:3–5`.
+/// `path:3` or `path:3–5`, "(before the change)" on the old side.
 fn place(at: &DraftAnchor) -> String {
-    if at.from_line == at.to_line {
+    let lines = if at.from_line == at.to_line {
         format!("{}:{}", at.path, at.to_line)
     } else {
         format!("{}:{}–{}", at.path, at.from_line, at.to_line)
+    };
+    match at.old() {
+        true => format!("{lines} (before the change)"),
+        false => lines,
     }
 }
 
-/// The lines `args` name (`line`, `start_line`) of `path` as committed at the HEAD of `dir`.
-fn anchor(dir: &Path, path: &str, args: &Value) -> Result<DraftAnchor, String> {
+/// The lines `args` name (`line`, `start_line`) of `path` as committed at the HEAD of `dir`,
+/// or with `side` "old" (`old`: if `args` has none) at the base of item `id`'s change: the
+/// file before the change.
+fn anchor(
+    state: &AppState,
+    id: i64,
+    dir: &Path,
+    path: &str,
+    args: &Value,
+    old: bool,
+) -> Result<DraftAnchor, String> {
     let to = int(args, "line")?.ok_or("`line` is missing")?;
     let from = int(args, "start_line")?.unwrap_or(to);
-    let head = crate::git::head(dir)?;
+    let old = match args.get("side") {
+        None | Some(Value::Null) => old,
+        Some(_) => match string(args, "side")?.as_str() {
+            "old" => true,
+            "new" => false,
+            _ => return Err("`side` is \"new\" or \"old\"".into()),
+        },
+    };
+    let (rev, version) = match old {
+        true => {
+            let base = crate::workitem::review_range(state, id)?.1;
+            let version = format!("before the change (at the PR's base, {})", &base[..8]);
+            (base, version)
+        }
+        false => {
+            let head = crate::git::head(dir)?;
+            let version = format!("at HEAD ({})", &head[..8]);
+            (head, version)
+        }
+    };
     let path = path.trim_start_matches("./");
-    let content = crate::git::git(dir, &["show", &format!("{head}:{path}")]).map_err(|_| {
+    let content = crate::git::git(dir, &["show", &format!("{rev}:{path}")]).map_err(|_| {
         format!(
-            "{path} is not in the worktree's HEAD ({}): give its path from the repository's root, as committed",
-            &head[..8]
+            "{path} is not in the repository {version}: give its path from the repository's root, as committed"
         )
     })?;
     let content = String::from_utf8_lossy(&content);
     let lines: Vec<&str> = content.lines().collect();
     if from > to || to as usize > lines.len() {
         return Err(format!(
-            "{path} has {} lines at HEAD: there are no lines {from}–{to}",
+            "{path} has {} lines {version}: there are no lines {from}–{to}",
             lines.len()
         ));
     }
@@ -659,7 +727,8 @@ fn anchor(dir: &Path, path: &str, args: &Value) -> Result<DraftAnchor, String> {
         from_line: from,
         to_line: to,
         code: lines[from as usize - 1..to as usize].join("\n"),
-        rev: Some(head),
+        rev: Some(rev),
+        side: if old { "old" } else { "new" }.into(),
     })
 }
 
@@ -677,20 +746,22 @@ fn thread_place(t: &crate::github::Thread) -> String {
     }
 }
 
-/// Where a reply shows: its thread's line, in the PR's head on GitHub (an outdated thread's
-/// line is in an older version: no commit is known for it).
+/// Where a reply shows: its thread's line, in the PR's head on GitHub, or for a thread on the
+/// old side (lines the PR deletes) in the version before the change (an outdated thread's line
+/// is in an older version: no commit is known for it).
 fn thread_anchor(state: &AppState, id: i64, dir: &Path, t: &crate::github::Thread) -> DraftAnchor {
     let line = t.line.and_then(|l| u32::try_from(l).ok()).unwrap_or(0);
-    let rev = (!t.outdated)
-        .then(|| {
-            state
-                .store
-                .item(id)
-                .and_then(|i| crate::workitem::summary(&i))
-        })
-        .and_then(Result::ok)
-        .map(|s| s.head_sha)
-        .filter(|sha| !sha.is_empty());
+    let rev = match t.left {
+        _ if t.outdated => None,
+        true => crate::workitem::review_range(state, id).ok().map(|r| r.1),
+        false => state
+            .store
+            .item(id)
+            .and_then(|i| crate::workitem::summary(&i))
+            .ok()
+            .map(|s| s.head_sha),
+    }
+    .filter(|sha| !sha.is_empty());
     let code = rev
         .as_ref()
         .filter(|_| line > 0)
@@ -708,6 +779,7 @@ fn thread_anchor(state: &AppState, id: i64, dir: &Path, t: &crate::github::Threa
         to_line: line,
         code,
         rev,
+        side: if t.left { "old" } else { "new" }.into(),
     }
 }
 
@@ -721,6 +793,9 @@ fn note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
         .and_then(|item| crate::workitem::summary(&item))
         .map(|s| s.head_sha)
         .unwrap_or_default();
+    if at.old() {
+        return old_note(state, id, at, &pr_head);
+    }
     if rev != pr_head {
         return format!(
             " Note: the worktree's HEAD ({}) is not the PR's head on GitHub, which line comments \
@@ -729,7 +804,8 @@ fn note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
             &rev[..rev.len().min(8)]
         );
     }
-    let ranges = crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), rev);
+    let ranges =
+        crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), rev, false);
     let on_diff = ranges.is_ok_and(|r| {
         r.iter()
             .flat_map(|(_, ranges)| ranges)
@@ -741,6 +817,26 @@ fn note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
         " Note: these lines are not all in one hunk of the PR's diff (changed lines and the 3 \
          around them), so GitHub would not take it as a line comment: it goes into the \
          review's text unless you move it."
+            .into()
+    }
+}
+
+/// `note` for lines of the version before the change: GitHub takes them as LEFT comments in the
+/// hunks of the PR's diff at its head, numbered as at its base.
+fn old_note(state: &AppState, id: i64, at: &DraftAnchor, pr_head: &str) -> String {
+    let ranges =
+        crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), pr_head, true);
+    let on_diff = ranges.is_ok_and(|r| {
+        r.iter()
+            .flat_map(|(_, ranges)| ranges)
+            .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
+    });
+    if on_diff {
+        String::new()
+    } else {
+        " Note: these lines are not all in one hunk of the PR's diff on the old side (deleted \
+         lines and the 3 around them), so GitHub would not take it as a line comment: it goes \
+         into the review's text unless you move it."
             .into()
     }
 }
@@ -978,6 +1074,7 @@ mod tests {
                 to_line: to,
                 code: "x".into(),
                 rev: rev.map(str::to_owned),
+                side: "new".into(),
             },
             text: " fix ".into(),
             author: author.into(),
@@ -997,6 +1094,16 @@ mod tests {
         });
         let mut elsewhere = draft(6, 3, 3, Some("head"), "user");
         elsewhere.anchor.path = "B.java".into();
+        // On the old side: of the version before the change, in its hunks there.
+        let old = |id, from, to, rev| {
+            let mut d = draft(id, from, to, Some(rev), "user");
+            d.anchor.side = "old".into();
+            d
+        };
+        let ranges = Ranges {
+            new: ranges,
+            old: HashMap::from([("A.java".to_owned(), vec![(20, 22)])]),
+        };
         let plan = classify(
             vec![
                 draft(1, 10, 10, Some("head"), "user"),
@@ -1006,22 +1113,33 @@ mod tests {
                 draft(5, 11, 14, Some("head"), "user"),
                 elsewhere,
                 reply,
+                old(7, 20, 21, "base"),
+                old(8, 10, 10, "base"),
+                old(10, 21, 21, "head"),
             ],
             "head",
+            "base",
             &ranges,
         );
-        let line = |l: u32, s: Option<u32>| LineComment {
+        let line = |l: u32, s: Option<u32>, side: &str| LineComment {
             path: "A.java".into(),
             line: l,
             start_line: s,
-            side: "RIGHT".into(),
+            side: side.into(),
             body: "fix".into(),
         };
-        assert_eq!(plan.line, [line(10, None), line(11, Some(9))]);
+        assert_eq!(
+            plan.line,
+            [
+                line(10, None, "RIGHT"),
+                line(11, Some(9), "RIGHT"),
+                line(21, Some(20), "LEFT")
+            ]
+        );
         assert_eq!(
             plan.folded.iter().map(|d| d.id).collect::<Vec<_>>(),
-            [3, 4, 5, 6],
-            "another version, outside a hunk, a file not in the diff"
+            [3, 4, 5, 6, 8, 10],
+            "another version, outside a hunk, a file not in the diff (on either side)"
         );
         assert_eq!(
             plan.replies,
@@ -1030,7 +1148,11 @@ mod tests {
                 body: "fix".into()
             }]
         );
-        assert_eq!(plan.drafts.len(), 7);
+        assert_eq!(plan.drafts.len(), 10);
+        assert_eq!(
+            review_body("", &[old(8, 10, 10, "base")]),
+            "- `A.java:10` (before the change) — fix"
+        );
         assert_eq!(
             review_body("Looks good", &[draft(1, 3, 4, None, "user")]),
             "Looks good\n\n- `A.java:3-4` — fix"
@@ -1155,6 +1277,89 @@ mod tests {
         assert!(app.state.store.drafts(id).unwrap().is_empty());
         assert!(app.state.store.take_agent_notes(id).unwrap().is_empty());
         assert!(tool("submit_review", json!({"event": "MERGE"})).is_err());
+    }
+
+    #[test]
+    fn the_agent_comments_on_lines_the_pr_deletes() {
+        let app = TestApp::new();
+        let lines: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        app.push_to("main", &[("long.txt", &lines)], "me");
+        let (id, wt) = app.pr_with_worktree(5, "feature");
+        write(&wt.join("long.txt"), &lines.replace("line 10\n", ""));
+        commit(&wt, "Drop line 10", "me");
+        crate::testkit::git(&wt, &["push", "-q", "origin", "feature"]);
+        let mut data = app.data();
+        data["prs"][0]["threads"] = json!([
+            {"id": "PRRT_9", "path": "long.txt", "line": 10, "side": "LEFT", "comment_id": 9,
+             "author": "bob", "body": "Why drop it?", "html": "<p>Why drop it?</p>"},
+        ]);
+        app.set_data(&data);
+        app.poll().unwrap();
+        app.start_agent(id);
+        let token = app.state.terminals.token(&id.to_string()).unwrap();
+        let call = |name, args| call(&app.state, Some(&token), name, &args);
+        let base = crate::workitem::review_range(&app.state, id).unwrap().1;
+
+        let answer = call(
+            "add_review_comment",
+            json!({"path": "long.txt", "line": 10, "side": "old", "body": "It was needed."}),
+        )
+        .unwrap();
+        assert!(
+            answer.ends_with("long.txt:10 (before the change)."),
+            "{answer}"
+        );
+        let d = &app.state.store.drafts(id).unwrap()[0];
+        assert_eq!(
+            (
+                d.anchor.side.as_str(),
+                d.anchor.code.as_str(),
+                d.anchor.rev.as_deref()
+            ),
+            ("old", "line 10", Some(base.as_str()))
+        );
+        // Far from what the PR deletes: said.
+        assert!(
+            call(
+                "add_review_comment",
+                json!({"path": "long.txt", "line": 1, "side": "old", "body": "x"})
+            )
+            .unwrap()
+            .contains("not all in one hunk of the PR's diff on the old side")
+        );
+        assert!(
+            call(
+                "add_review_comment",
+                json!({"path": "long.txt", "line": 21, "side": "old", "body": "x"})
+            )
+            .unwrap_err()
+            .contains("has 20 lines before the change")
+        );
+        // A reply in a thread on the old side is at its line there.
+        call(
+            "reply_to_review_thread",
+            json!({"thread": "PRRT_9", "body": "It was."}),
+        )
+        .unwrap();
+        let reply = app.state.store.drafts(id).unwrap().pop().unwrap();
+        assert_eq!(
+            (
+                reply.anchor.side.as_str(),
+                reply.anchor.to_line,
+                reply.anchor.code.as_str()
+            ),
+            ("old", 10, "line 10")
+        );
+
+        let plan = plan(&app.state, id, None, None).unwrap();
+        assert_eq!(
+            plan.line
+                .iter()
+                .map(|c| (c.line, c.side.as_str(), c.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(10, "LEFT", "It was needed.")]
+        );
+        assert_eq!((plan.folded.len(), plan.replies.len()), (1, 1));
     }
 
     #[test]

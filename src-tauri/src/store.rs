@@ -243,6 +243,11 @@ CREATE INDEX impact_entries_item ON impact_entries(item_id);
 -- texts), e.g. that the user submitted its drafts to GitHub.
 ALTER TABLE work_items ADD COLUMN agent_notes TEXT;
 "#,
+    r#"
+-- The side of the diff a draft's lines are on: 'new' (the PR's version) or 'old' (the file
+-- before the change, at the PR's base: lines it deletes, or the ones around them).
+ALTER TABLE review_drafts ADD COLUMN side TEXT NOT NULL DEFAULT 'new';
+"#,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -351,6 +356,21 @@ pub struct DraftAnchor {
     pub code: String,
     /// The commit of that version; `None` for uncommitted changes.
     pub rev: Option<String>,
+    /// "new": the version after the change; "old": the one before it (`rev` is then the base
+    /// the change was taken from), where the lines it deletes are.
+    #[serde(default = "new_side")]
+    pub side: String,
+}
+
+fn new_side() -> String {
+    "new".into()
+}
+
+impl DraftAnchor {
+    /// On the version before the change.
+    pub fn old(&self) -> bool {
+        self.side == "old"
+    }
 }
 
 /// A draft line comment of a review, the user's or the agent's ("user", "agent").
@@ -1214,7 +1234,7 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id, path, from_line, to_line, code, rev, text, author, edited,
-                        reply_to, reply_to_author, reply_to_text
+                        reply_to, reply_to_author, reply_to_text, side
                  FROM review_drafts WHERE item_id = ?1 ORDER BY id",
             )
             .map_err(err)?;
@@ -1227,6 +1247,7 @@ impl Store {
                     to_line: r.get(3)?,
                     code: r.get(4)?,
                     rev: r.get(5)?,
+                    side: r.get(12)?,
                 },
                 text: r.get(6)?,
                 author: r.get(7)?,
@@ -1258,8 +1279,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO review_drafts (item_id, path, from_line, to_line, code, rev, text, author,
-                                        reply_to, reply_to_author, reply_to_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                        reply_to, reply_to_author, reply_to_text, side)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 at.path,
@@ -1272,6 +1293,7 @@ impl Store {
                 reply_to.map(|r| &r.thread),
                 reply_to.map(|r| &r.author),
                 reply_to.map(|r| &r.text),
+                if at.old() { "old" } else { "new" },
             ],
         )
         .map_err(err)?;
@@ -1301,7 +1323,8 @@ impl Store {
     pub fn move_draft(&self, id: i64, draft: i64, at: &DraftAnchor) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE review_drafts SET path = ?3, from_line = ?4, to_line = ?5, code = ?6, rev = ?7
+            "UPDATE review_drafts SET path = ?3, from_line = ?4, to_line = ?5, code = ?6, rev = ?7,
+                                      side = ?8
              WHERE item_id = ?1 AND id = ?2",
             params![
                 id,
@@ -1310,7 +1333,8 @@ impl Store {
                 at.from_line,
                 at.to_line,
                 at.code,
-                at.rev
+                at.rev,
+                if at.old() { "old" } else { "new" },
             ],
         )
         .map(|n| n > 0)
@@ -1983,6 +2007,7 @@ mod tests {
             to_line: line + 1,
             code: "x\ny".into(),
             rev: Some("abc".into()),
+            side: "new".into(),
         };
         let mine = store.add_draft(id, &at(3), "Why?", "user", None).unwrap();
         let agents = store

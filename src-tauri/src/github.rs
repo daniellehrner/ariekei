@@ -819,6 +819,8 @@ pub struct Thread {
     pub id: String,
     pub path: String,
     pub line: Option<i64>,
+    /// On the diff's old side (lines the PR deletes): `line` is of the file before the change.
+    pub left: bool,
     pub outdated: bool,
     pub resolved: bool,
     pub comments: Vec<ThreadComment>,
@@ -857,7 +859,7 @@ const CONVERSATION: &str = r#"query($owner: String!, $name: String!, $number: In
     reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
     comments(first: 100) { nodes { databaseId author { login __typename } bodyHTML createdAt url } }
     reviews(last: 50) { nodes { author { login __typename } state body bodyHTML submittedAt } }
-    reviewThreads(first: 100) { nodes { id isResolved isOutdated path line originalLine
+    reviewThreads(first: 100) { nodes { id isResolved isOutdated path line originalLine diffSide
       comments(first: 50) { nodes { databaseId author { login __typename } body bodyHTML createdAt diffHunk url } } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
       __typename
@@ -911,6 +913,8 @@ pub struct ThreadView {
     pub id: String,
     pub path: String,
     pub line: Option<i64>,
+    /// On the diff's old side: `line` is of the file before the change.
+    pub left: bool,
     pub resolved: bool,
     pub outdated: bool,
     /// The diff around the commented line, from the thread's first comment.
@@ -988,6 +992,7 @@ pub fn parse_conversation(pr: &Value, viewer: &str) -> Conversation {
             id: s(&t["id"]),
             path: s(&t["path"]),
             line: t["line"].as_i64().or(t["originalLine"].as_i64()),
+            left: t["diffSide"] == "LEFT",
             resolved: t["isResolved"].as_bool().unwrap_or_default(),
             outdated: t["isOutdated"].as_bool().unwrap_or_default(),
             diff_hunk: s(&t["comments"]["nodes"][0]["diffHunk"]),
@@ -1212,6 +1217,7 @@ pub fn parse_detail(pr: &Value) -> PrDetail {
             id: s(&t["id"]),
             path: s(&t["path"]),
             line: t["line"].as_i64().or(t["originalLine"].as_i64()),
+            left: t["diffSide"] == "LEFT",
             outdated: t["isOutdated"].as_bool().unwrap_or_default(),
             resolved: t["isResolved"].as_bool().unwrap_or_default(),
             comments: nodes(&t["comments"])

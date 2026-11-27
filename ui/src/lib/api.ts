@@ -192,6 +192,8 @@ export interface Thread {
   id: string;
   path: string;
   line: number | null;
+  /** On the diff's old side: `line` is of the file before the change. */
+  left: boolean;
   resolved: boolean;
   outdated: boolean;
   diffHunk: string;

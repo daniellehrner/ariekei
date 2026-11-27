@@ -19,7 +19,8 @@ D-Bus; to choose the theme, point D-Bus nowhere and set it in a GTK settings fil
   E2E_WEBDRIVER=http://127.0.0.1:4444 python3 -I e2e/gallery.py <app> <work> [light|dark] [1440x900] [screen,...]
 
 Screens: connect, empty (nothing selected yet), overview, menu, repo-remove (its confirm), comments, collapsed, waiting, terminal, review,
-scope-menu, selection, drafts, submit, code-menu, ask-agent, shortcuts, review-hidden, impact-empty
+scope-menu, selection, drafts, submit, code-menu, ask-agent, drafts-old (a comment on a deleted line,
+side by side and unified), shortcuts, review-hidden, impact-empty
 (someone else's PR before it has an agent), impact (the map its agent makes as it starts), notice-arriving,
 notices, inbox (every section, one item starred), browse, new-task (on a fork's branch),
 change-end (n past the last change), task (a task with the PR its agent opened), moved (its
@@ -223,7 +224,7 @@ try:
         s.wait(".inbox.collapsed", timeout=10)
         shot(s, "collapsed")
         s.js("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true }))")
-    if need("review", "scope-menu", "change-end", "selection", "drafts", "submit", "code-menu", "ask-agent", "shortcuts", "review-hidden"):
+    if need("review", "scope-menu", "change-end", "selection", "drafts", "submit", "code-menu", "ask-agent", "drafts-old", "shortcuts", "review-hidden"):
         tab(s, "Review")
         s.wait("[data-file]", timeout=60)
         shot(s, "review")
@@ -277,6 +278,26 @@ try:
             s.type(s.wait("[data-ask] textarea"), "Why is the pivot block reset here and not in the constructor?")
             shot(s, "ask-agent")
             s.js("document.querySelector('[data-ask] textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+        if need("drafts-old"):
+            # A comment on a line the change replaces: in the left pane, and in a unified diff
+            # right below the deleted line.
+            s.js("[...document.querySelectorAll('[data-submit] button')].find((b) => b.textContent.trim() === 'Cancel')?.click()")
+            if s.js("return document.querySelector(\"[data-opt='unified']\").getAttribute('aria-pressed') === 'true'"):
+                click(s, "[data-opt='unified']")
+            click(s, "[data-file$='SnapSyncState.java']")
+            s.wait_js("return document.querySelectorAll('.diff .cm-content').length === 2", timeout=30)
+            s.js("""const el = document.querySelectorAll('.diff .cm-content')[0];
+              const view = el && (el.cmView?.rootView?.view ?? el.cmTile?.root?.view ?? el.cmView?.view);
+              const doc = view.state.doc; view.dispatch({ selection: { anchor: doc.line(35).from, head: doc.line(35).to }, scrollIntoView: true });""")
+            s.type(s.wait("[data-composer] input"), "Keep the plain check for a node that is not snap syncing?")
+            click(s, "[data-add-comment]")
+            s.wait(".diff [data-old-side]", timeout=10)
+            shot(s, "drafts-old")
+            click(s, "[data-opt='unified']")
+            s.wait(".diff .cm-deletedLine", timeout=10)
+            s.js("document.querySelector('.diff [data-old-side]')?.scrollIntoView({ block: 'center' })")
+            shot(s, "drafts-old-unified")
+            click(s, "[data-opt='unified']")
         if need("shortcuts"):
             key(s, "?")
             shot(s, "shortcuts")

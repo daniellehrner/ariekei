@@ -41,7 +41,9 @@ How the review view works, and the research it is based on.
   follow from it. On someone else's PR the agent maps the change as soon as it starts; when
   the head moves on, Update the map.
 - **Comments** are drafted in the dock under the diff and show as cards right below their lines
-  (their lines keep a mark in the gutter). On someone else's PR the agent drafts its own beside
+  (their lines keep a mark in the gutter), also on lines the PR deletes: selected in the left
+  pane, or a deleted line right-clicked in a unified diff; they go to GitHub on the diff's left
+  side. On someone else's PR the agent drafts its own beside
   yours, with Ariekei's tools, and its replies in other reviewers' threads; each can be edited,
   or sent back to the agent with a prompt to redraft it. A draft reply also shows in its thread
   in Comments, the only place for one whose code changed or went since (an outdated thread).

@@ -17,6 +17,8 @@ data.json: {"viewer": "me", "upstream": <path of the "GitHub" git repo, optional
                      base_ref, state, requested (bool),
                      assigned (bool), reviewed (bool, by the viewer), draft (bool), decision, ci,
                      failing, body_html, comments: [...], threads: [...]}],
+            A thread is on its "path" and "line", on "side" RIGHT (default) or LEFT (lines the
+            PR deletes), "outdated" (bool) when its code changed since.
             A comment, a thread's first one (its "author", "html") or a thread's reply
             ("replies": [{comment_id, author, html}]) with "at" (when it was made) is also
             activity the poll sees; without, only the conversation. (The poll sees who wrote
@@ -159,7 +161,8 @@ def conversation(pr):
         "comments": nodes([{"databaseId": i + 1, "author": actor(cm["author"]), "bodyHTML": cm["html"], "createdAt": cm.get("at", "2026-10-11T10:00:00Z"), "url": ""} for i, cm in enumerate(pr.get("comments", []))]),
         "reviews": nodes([]),
         "reviewThreads": nodes([{
-            "id": t["id"], "isResolved": t.get("resolved", False), "isOutdated": False, "path": t["path"], "line": t["line"], "originalLine": t["line"],
+            "id": t["id"], "isResolved": t.get("resolved", False), "isOutdated": t.get("outdated", False), "path": t["path"],
+            "line": None if t.get("outdated") else t["line"], "originalLine": t["line"], "diffSide": t.get("side", "RIGHT"),
             "comments": thread_comments(t),
         } for t in pr.get("threads", [])]),
     })

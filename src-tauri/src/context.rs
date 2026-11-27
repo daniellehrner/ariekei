@@ -307,6 +307,7 @@ mod tests {
                 id: "PRRT_1".into(),
                 path: "src/A.java".into(),
                 line: Some(12),
+                left: false,
                 outdated: true,
                 resolved: false,
                 comments: vec![ThreadComment {

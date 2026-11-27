@@ -68,6 +68,7 @@
     <Mark who={draft.author === "agent" ? "agent" : "you"} />
     <strong>{draft.author === "agent" ? "Agent" : "You"}</strong>
     {#if draft.replyTo}<span class="muted" data-reply-to={draft.replyTo.thread}>· reply in {draft.replyTo.author}'s thread</span>{/if}
+    {#if draft.side === "old"}<span class="muted" data-old-side title="On the version before the change: lines the PR deletes, or the ones around them">· before the change</span>{/if}
     {#if draft.edited}<span class="muted" data-edited>· edited by you</span>{/if}
     {#if elsewhere && draft.rev}<span class="muted" title="Drafted on commit {draft.rev}; the lines may have moved since">· on {draft.rev.slice(0, 8)}</span>{/if}
     <span class="grow"></span>

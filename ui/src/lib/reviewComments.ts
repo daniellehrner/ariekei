@@ -13,6 +13,9 @@ export interface DraftComment {
   text: string;
   // The commit whose version of the file the lines refer to; null for uncommitted changes.
   rev: string | null;
+  // The diff's side: "old" for the version before the change (lines the PR deletes, or those
+  // around them), whose commit `rev` then is.
+  side: "new" | "old";
 }
 
 // An existing review thread on GitHub: its GraphQL id, and who started it with what.
@@ -33,12 +36,15 @@ export interface ReviewDraft extends DraftComment {
 
 export const draftLines = (c: DraftComment) => (c.fromLine === c.toLine ? `${c.fromLine}` : `${c.fromLine}–${c.toLine}`);
 
+/** " (before the change)" for a draft on the old side. */
+export const sideNote = (c: { side?: "new" | "old" }) => (c.side === "old" ? " (before the change)" : "");
+
 /** The message for the agent about one draft: which, what it says, and the user's prompt. */
 export function draftMessage(d: ReviewDraft, prompt: string): string {
   const by = d.author === "agent" ? (d.edited ? "drafted by you, edited by me" : "drafted by you") : "drafted by me";
   const quote = d.text.trim().split("\n").map((l) => `> ${l}`).join("\n");
   const what = d.replyTo ? `reply #${d.id} in ${d.replyTo.author}'s thread ${d.replyTo.thread}` : `review comment #${d.id}`;
-  return `About ${what} on ${d.path}:${draftLines(d)} (${by}):\n\n${quote}\n\n${prompt.trim()}\n\nIf it should change, change it with update_review_comment.`;
+  return `About ${what} on ${d.path}:${draftLines(d)}${sideNote(d)} (${by}):\n\n${quote}\n\n${prompt.trim()}\n\nIf it should change, change it with update_review_comment.`;
 }
 
 /** Whether draft `d` shows in the diff of `files`: a reply in a thread whose code changed since
@@ -54,7 +60,7 @@ export function feedbackMessage(comments: (DraftComment & { replyTo?: ThreadRef 
   const items = comments.map((c, i) => {
     const quote = c.code.split("\n").slice(0, 6).map((l) => `   > ${l}`).join("\n");
     const thread = c.replyTo ? ` (answering ${c.replyTo.author}'s review thread there)` : "";
-    return `${i + 1}. ${c.path}:${lines(c)}${thread}\n${quote}\n   ${c.text.trim().replaceAll("\n", "\n   ")}`;
+    return `${i + 1}. ${c.path}:${lines(c)}${sideNote(c)}${thread}\n${quote}\n   ${c.text.trim().replaceAll("\n", "\n   ")}`;
   });
   return `Review feedback on your changes:\n\n${items.join("\n\n")}\n\nPlease address each point.`;
 }

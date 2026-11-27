@@ -128,7 +128,9 @@ told apart in grey-scale and with colour blindness:
   square for yours, a copper circle for the agent's). A card stays within the visible pane when
   the code scrolls sideways. A draft reply is the same card in its thread in Comments, after
   the thread's comments; one in an outdated thread is only there, and the dock's list says
-  "outdated thread" in grey and opens it.
+  "outdated thread" in grey and opens it. A draft on deleted lines (the old side) is in the left
+  pane, or in a unified diff right below those deleted lines (before the change's new lines);
+  its card says "before the change" in grey, the dock's list "before".
 - Below an 880 px diff column the diff is unified, unless chosen otherwise with `u`; an added or
   deleted file always shows as one pane.
 - Only the changed lines' gutter markers are coloured, not the whole change column.
@@ -174,7 +176,8 @@ dock), so it has to be seen without being loud:
 
 Right-clicking code in the review opens a menu (`CodeMenu.svelte`) instead of the browser's,
 headed by the lines and their side ("Lines 34–36 · new version"): **Ask agent…** with the
-agent's `Mark` and `a`, **Comment on lines** (new side only) with your `Mark` and `c`, and
+agent's `Mark` and `a`, **Comment on lines** (either side; on a deleted line of a unified diff
+too) with your `Mark` and `c`, and
 **Copy**. Without an agent, Ask agent says why on a second line. Ask agent opens a prompt box
 (`AskAgent.svelte`) below the lines, else above them, else docked over the dock, never covering
 them, and within the new pane; while the agent waits for permission it says so with "Answer in

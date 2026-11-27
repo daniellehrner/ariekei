@@ -29,7 +29,7 @@
 
 <script lang="ts">
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-  import { MergeView, getChunks, unifiedMergeView } from "@codemirror/merge";
+  import { MergeView, getChunks, getOriginalDoc, unifiedMergeView } from "@codemirror/merge";
   import { syntaxHighlighting } from "@codemirror/language";
   import { EditorSelection, EditorState, Text, type Extension } from "@codemirror/state";
   import { EditorView } from "@codemirror/view";
@@ -155,7 +155,9 @@
   // The diff shown: a side-by-side MergeView, or one editor with the unified merge view.
   let merge: MergeView | null = null;
   let unified: EditorView | null = null;
-  let selection: { fromLine: number; toLine: number; code: string } | null = $state(null);
+  // The lines selected to comment on, and their side: "old" in the left pane, or a deleted line
+  // of the unified diff right-clicked.
+  let selection: { fromLine: number; toLine: number; code: string; side: "new" | "old" } | null = $state(null);
   let draft = $state("");
   // The dock's comment composer opens with a selection; asking the agent or submitting closes
   // it (the selection stays) until the selection changes.
@@ -207,7 +209,7 @@
       // Drafts the view state kept before the item stored them.
       const kept = view.comments ?? [];
       view.comments = undefined;
-      for (const c of kept) await api.addDraft(id, { path: c.path, fromLine: c.fromLine, toLine: c.toLine, code: c.code, rev: c.rev }, c.text).catch(() => {});
+      for (const c of kept) await api.addDraft(id, { path: c.path, fromLine: c.fromLine, toLine: c.toLine, code: c.code, rev: c.rev, side: c.side ?? "new" }, c.text).catch(() => {});
       loadDrafts();
     });
     const unlisten = listen<number>("drafts-changed", (e) => e.payload === id && loadDrafts());
@@ -411,27 +413,31 @@
     host.textContent = "";
     if (onlyWhitespace) return land();
     const common: Extension[] = [basicSetup, ...lang, ariekeiTheme, syntaxHighlighting(ariekeiHighlight), hscroll(bars!)];
+    // The selection of either side is what a comment goes on.
+    const selects = (side: "new" | "old") =>
+      EditorView.updateListener.of((u) => {
+        if (!u.selectionSet && !u.docChanged) return;
+        const sel = u.state.selection.main;
+        if (sel.empty) {
+          if (selection?.side === side) selection = null;
+          return;
+        }
+        const doc = u.state.doc;
+        const next = { fromLine: doc.lineAt(sel.from).number, toLine: doc.lineAt(sel.to).number, code: doc.sliceString(sel.from, sel.to), side };
+        if (next.fromLine !== selection?.fromLine || next.toLine !== selection?.toLine || side !== selection?.side) composerOff = false;
+        selection = next;
+      });
     const onUpdate = EditorView.updateListener.of((u) => {
       if (u.docChanged) {
         editedPath = path;
         // With the file's own line endings (doc.toString() would join with "\n").
         editedFile = u.state.sliceDoc();
       }
-      if (u.selectionSet || u.docChanged) {
-        const sel = u.state.selection.main;
-        if (sel.empty) selection = null;
-        else {
-          const doc = u.state.doc;
-          const next = { fromLine: doc.lineAt(sel.from).number, toLine: doc.lineAt(sel.to).number, code: doc.sliceString(sel.from, sel.to) };
-          if (next.fromLine !== selection?.fromLine || next.toLine !== selection?.toLine) composerOff = false;
-          selection = next;
-        }
-      }
     });
     // Each side split into git's lines, keeping its line endings (lib/gitDiff.ts).
     const [oldSep, newSep] = [EditorState.lineSeparator.of(lineSeparatorOf(d.old)), EditorState.lineSeparator.of(lineSeparatorOf(d.new))];
     const canEdit = to === null && !d.lossy;
-    const newDoc = [...draftMarks, ...draftCards, ...impactLinks, ...common, newSep, EditorView.editable.of(canEdit), EditorState.readOnly.of(!canEdit), onUpdate, currentChange];
+    const newDoc = [...draftMarks, ...draftCards, ...impactLinks, ...common, newSep, EditorView.editable.of(canEdit), EditorState.readOnly.of(!canEdit), onUpdate, selects("new"), currentChange];
     const diffConfig = { override: gitOverride(d.old, d.new, d.hunks) };
     const collapseUnchanged = { margin: 3, minSize: 6 };
     if (onePane) {
@@ -446,7 +452,7 @@
     } else {
       merge = new MergeView({
         parent: host,
-        a: { doc: d.old, extensions: [...common, oldSep, EditorState.readOnly.of(true)] },
+        a: { doc: d.old, extensions: [...draftMarks, ...draftCards, ...common, oldSep, EditorState.readOnly.of(true), selects("old")] },
         b: { doc: d.new, extensions: newDoc },
         collapseUnchanged,
         gutter: true,
@@ -509,12 +515,39 @@
     });
   }
 
-  // The drafts on this file: their lines marked in the gutter, their cards below them.
+  // The drafts on this file: their lines marked in the gutter, their cards below them; those
+  // on the old side in the left pane, or in a unified diff below the deleted lines they are on.
   function placeDrafts() {
     const v = newSide();
-    if (!v) return;
+    if (!v || !range) return;
     const here = view.file ? drafts.filter((c) => inDiff(c, [view.file!])) : [];
-    v.dispatch({ effects: [setDraftLines.of(draftLines(here)), setDraftCards.of({ drafts: here, shownRev, actions: cardActions })] });
+    const [olds, news] = [here.filter((d) => d.side === "old"), here.filter((d) => d.side !== "old")];
+    const oldRev = range[0];
+    if (merge) {
+      v.dispatch({ effects: [setDraftLines.of(draftLines(news)), setDraftCards.of({ drafts: news, shownRev, actions: cardActions })] });
+      merge.a.dispatch({ effects: [setDraftLines.of(draftLines(olds)), setDraftCards.of({ drafts: olds, shownRev: oldRev, oldRev, actions: cardActions })] });
+    } else {
+      const at = (d: ReviewDraft, state: EditorState) => (d.side === "old" ? oldAt(state, d.toLine) : null) ?? newAt(state, d);
+      v.dispatch({ effects: [setDraftLines.of(draftLines(news)), setDraftCards.of({ drafts: here, shownRev, oldRev, actions: cardActions, at })] });
+    }
+  }
+  const newAt = (state: EditorState, d: ReviewDraft) =>
+    d.side !== "old" && d.toLine >= 1 && d.toLine <= state.doc.lines ? { pos: state.doc.line(d.toLine).to, side: 1 } : null;
+
+  // Where line `n` of the old version is in a unified diff: right below the deleted lines of its
+  // change when it is one of them (after their widget, before the change's new lines), else
+  // below the new line it stayed as.
+  function oldAt(state: EditorState, n: number): { pos: number; side: number } | null {
+    const orig = getOriginalDoc(state);
+    if (n < 1 || n > orig.lines) return null;
+    const at = orig.line(n).from;
+    let delta = 0;
+    for (const c of getChunks(state)?.chunks ?? []) {
+      if (at < c.fromA) break;
+      if (at < Math.max(c.toA, c.fromA + 1)) return { pos: c.fromB, side: -0.5 };
+      delta = c.toB - c.toA;
+    }
+    return { pos: state.doc.lineAt(Math.min(state.doc.length, at + delta)).to, side: 1 };
   }
   $effect(() => {
     void drafts;
@@ -532,9 +565,10 @@
     view.file = d.path;
   }
   function scrollToDraft(d: ReviewDraft) {
-    const v = newSide();
-    if (!v || d.toLine < 1 || d.toLine > v.state.doc.lines) return;
-    v.dispatch({ effects: EditorView.scrollIntoView(v.state.doc.line(d.toLine).to, { y: "center" }) });
+    const v = d.side === "old" && merge ? merge.a : newSide();
+    if (!v) return;
+    const pos = d.side === "old" && unified ? oldAt(v.state, d.toLine)?.pos : d.toLine >= 1 && d.toLine <= v.state.doc.lines ? v.state.doc.line(d.toLine).to : undefined;
+    if (pos !== undefined) v.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "center" }) });
   }
 
   // The changes of the new side, as document ranges in order.
@@ -650,8 +684,9 @@
   }
 
   function clearSelection() {
-    const v = newSide();
-    if (v) v.dispatch({ selection: { anchor: v.state.selection.main.head } });
+    for (const v of [newSide(), merge?.a]) {
+      if (v && !v.state.selection.main.empty) v.dispatch({ selection: { anchor: v.state.selection.main.head } });
+    }
     selection = null;
   }
 
@@ -659,9 +694,10 @@
   // where it is.
   async function addComment(e?: SubmitEvent) {
     e?.preventDefault();
-    if (!selection || !view.file || !draft.trim()) return;
-    // Edits not saved yet are not part of any version on disk.
-    const rev = editedPath === view.file ? null : shownRev;
+    if (!selection || !view.file || !range || !draft.trim()) return;
+    // The old side is the scope's version before the change; edits not saved yet are not part
+    // of any version on disk.
+    const rev = selection.side === "old" ? range[0] : editedPath === view.file ? null : shownRev;
     try {
       await api.addDraft(id, { path: view.file, ...selection, rev }, draft);
     } catch (e) {
@@ -707,8 +743,8 @@
   // else the clicked line, which gets selected so it shows what the menu is about.
   function onContextMenu(e: MouseEvent) {
     const target = e.target as HTMLElement;
-    // Deleted lines in the unified diff are not part of a document: the browser's menu.
-    if (target.closest?.(".cm-deletedChunk")) return;
+    // Deleted lines in the unified diff are not part of a document: found by their place.
+    if (target.closest?.(".cm-deletedChunk")) return onDeletedLine(e, target);
     const at = editorAt(target);
     if (!at) return;
     const { editor, side } = at;
@@ -732,6 +768,36 @@
     e.preventDefault();
     asking = null;
     codeMenu = { ...point, ask: askingAt(editor, from, to, code) };
+  }
+
+  // Right-click on a deleted line of the unified diff: the menu for that line of the old version
+  // (its number from where its change starts there), as for a line of the left pane.
+  function onDeletedLine(e: MouseEvent, target: HTMLElement) {
+    const line = target.closest<HTMLElement>(".cm-deletedLine");
+    const chunkDom = target.closest<HTMLElement>(".cm-deletedChunk");
+    if (!unified || !line || !chunkDom || !view.file || !range) return;
+    const state = unified.state;
+    const chunk = getChunks(state)?.chunks.find((c) => c.fromB === unified!.posAtDOM(chunkDom));
+    if (!chunk) return;
+    const orig = getOriginalDoc(state);
+    const n = orig.lineAt(chunk.fromA).number + [...chunkDom.querySelectorAll(".cm-deletedLine")].indexOf(line);
+    if (n < 1 || n > orig.lines) return;
+    e.preventDefault();
+    const box = line.getBoundingClientRect();
+    const pane = unified.dom.getBoundingClientRect();
+    const view_ = host?.getBoundingClientRect() ?? pane;
+    const code: CodeRef = { path: view.file, fromLine: n, toLine: n, code: orig.line(n).text, side: "old", rev: range[0] };
+    asking = null;
+    codeMenu = {
+      x: e.clientX || box.left,
+      y: e.clientY || box.bottom,
+      ask: {
+        x: box.left,
+        lines: { top: box.top, bottom: box.bottom },
+        area: { left: pane.left, right: pane.right, top: view_.top, bottom: dock?.getBoundingClientRect().top ?? view_.bottom },
+        code,
+      },
+    };
   }
 
   // The Ask agent box for code from..to of `editor`: by those lines, within its pane.
@@ -763,8 +829,9 @@
     asking = a;
   }
 
-  // The dock's composer, for the selection (`c`, or Comment on lines).
-  async function commentOn() {
+  // The dock's composer, for the selection (`c`), or for the lines of the code menu.
+  async function commentOn(code?: CodeRef) {
+    if (code) selection = { fromLine: code.fromLine, toLine: code.toLine, code: code.code, side: code.side };
     if (!selection) return;
     composerOff = false;
     asking = null;
@@ -1071,7 +1138,7 @@
         <CodeMenu x={m.x} y={m.y} lines={m.ask.code.fromLine === m.ask.code.toLine ? `Line ${m.ask.code.fromLine}` : `Lines ${refLines(m.ask.code)}`}
           side={m.ask.code.side}
           noAgent={canSendToAgent ? agentAway : "No agent on this item yet"}
-          oncomment={m.ask.code.side === "new" ? commentOn : undefined}
+          oncomment={() => commentOn(m.ask.code)}
           onask={() => openAsking(m.ask)} oncopy={() => copyCode(m.ask.code)} onclose={() => (codeMenu = null)} />
       {/if}
       {#if asking}
@@ -1092,7 +1159,7 @@
         {#if showComposer && selection}
           <form class="composer" onsubmit={addComment} data-composer>
             <Mark who="you" />
-            <label for="composer-{id}">Lines {selection.fromLine}{selection.toLine !== selection.fromLine ? `–${selection.toLine}` : ""}</label>
+            <label for="composer-{id}">Lines {selection.fromLine}{selection.toLine !== selection.fromLine ? `–${selection.toLine}` : ""}{#if selection.side === "old"}<span class="before">{" · before the change"}</span>{/if}</label>
             <!-- Enter adds; Esc drops the selection, also while typing here. -->
             <input id="composer-{id}" bind:value={draft} placeholder="Comment on these lines"
               onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), clearSelection())} />
@@ -1113,7 +1180,8 @@
                     data-draft-away={away || undefined}>
                     <code class:agent={c.author === "agent"}>{nameOf(c.path)}:{linesOf(c)}</code>
                     {#if c.replyTo}<span class="reply-to" title="A reply in {c.replyTo.author}'s thread">↩ {c.replyTo.author}</span>{/if}
-                    {#if away}<span class="away">{c.replyTo ? (c.rev === null ? "outdated thread" : "in Comments") : "not in this diff"}</span>{/if}
+                    {#if away}<span class="away">{c.replyTo ? (c.rev === null ? "outdated thread" : "in Comments") : "not in this diff"}</span>
+                    {:else if c.side === "old"}<span class="away" title="On the version before the change">before</span>{/if}
                     <span class="text">{c.text}</span>
                   </button>
                   <IconButton icon="trash" label="Remove draft" size={22} onclick={() => cardActions.remove(c).catch((e) => (error = String(e)))} />
@@ -1319,6 +1387,7 @@
   .dock { flex: none; border-top: 1px solid var(--border); background: var(--surface-0); display: flex; flex-direction: column; font-size: var(--fs-12); line-height: var(--lh-12); }
   .composer { display: flex; align-items: center; gap: var(--sp-3); margin: 0; padding: var(--sp-3) var(--sp-4) var(--sp-3) var(--sp-6); }
   .composer label { flex: none; font-weight: var(--fw-semibold); color: var(--you-strong); }
+  .composer .before { font-weight: var(--fw-regular); color: var(--text-muted); }
   .composer input { flex: 1; min-width: 120px; height: var(--h-control); }
   .empty-dock { display: flex; align-items: center; gap: var(--sp-4); height: 32px; padding: 0 var(--sp-4) 0 var(--sp-6); }
   .hint { color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

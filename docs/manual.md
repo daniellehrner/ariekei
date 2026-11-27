@@ -417,7 +417,7 @@ Right-click a line, or a selection of lines on either side of the diff, for the 
   lines, which version they are from (old or new side, the commit, or the working tree with
   unsaved edits), the code itself (up to 80 lines) and your prompt as written. **a** asks
   about the current selection.
-- **Comment on lines** (new side only, **c**) starts a draft comment.
+- **Comment on lines** (**c**) starts a draft comment, on either side.
 - **Copy** copies the code.
 
 After sending, the agent's Terminal opens, where the answer appears; the Review tab keeps your
@@ -431,10 +431,15 @@ take the question (a dialog open in its Terminal, say), the box stays open with 
 Everything of your review is in the dock under the diff.
 
 1. Select code on the right (new) side of the diff. The dock shows a comment field for those
-   lines (**c**, or **Comment on lines** in the code menu, takes you there).
+   lines (**c**, or **Comment on lines** in the code menu, takes you there). To comment on lines
+   the PR deletes, select them on the left (old) side, or in a unified diff right-click a
+   deleted line: the field says **before the change**, and on GitHub the comment is on the
+   diff's left side, as when you comment there.
 2. Type your comment and press **Add comment** (Enter). **Esc** drops the selection, also while
    you type. The comment shows in the diff as a card right below its last line, where GitHub
-   will show it, and its lines keep a small blue square in the gutter.
+   will show it, and its lines keep a small blue square in the gutter. One on deleted lines is
+   in the left pane, or in a unified diff right below the deleted lines, marked **before the
+   change** (in the list of drafts: **before**).
 3. Each card has **Edit** (Ctrl+Enter saves, Esc cancels), **Ask agent** (when the item has an
    agent) and a trash button.
    Drafts also collect in **Draft comments** in the dock, per item; click one to go to its card.
@@ -486,6 +491,10 @@ the diff it says **outdated thread**, and clicking it opens its thread in Commen
 
 A draft on an older version of the file (the author pushed since) says which commit it was
 made on, and goes into the review text rather than onto a line.
+
+The agent comments on lines the PR deletes too (`side: "old"`, numbered as in the file before
+the change), and its replies in threads on deleted lines are on that side; they show as yours
+do.
 
 ### The impact map
 
@@ -946,7 +955,7 @@ activity, a grey bar for lifecycle news.
 
 Not supported yet:
 
-- Pending (multi-session) GitHub reviews, suggestions, comments on deleted lines, editing or
+- Pending (multi-session) GitHub reviews, suggestions, editing or
   deleting your comments, a markdown preview.
 - Choosing the base branch or push remote for an issue's branch.
 - Accepting or rejecting single hunks, build/test results next to the diff, and opening a file

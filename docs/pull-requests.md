@@ -96,7 +96,7 @@ live in your clone.
 
 ## Not covered yet
 
-- Pending (multi-session) GitHub reviews, suggestions, comments on deleted lines (left side),
+- Pending (multi-session) GitHub reviews, suggestions,
   editing or deleting your comments, and a markdown preview for what you write.
 - Accepting or rejecting single hunks; build/test status in the review view (planned).
 - Not exercised end to end: **Send PR feedback to agent** against real GitHub, and

@@ -147,6 +147,11 @@ NEW_SIDE = """const el = [...document.querySelectorAll('.diff .cm-content')].at(
         const view = el && (el.cmView?.rootView?.view ?? el.cmTile?.root?.view ?? el.cmView?.view);"""
 
 
+# The old side's editor: the left one side by side.
+OLD_SIDE = """const el = [...document.querySelectorAll('.diff .cm-content')][0];
+        const view = el && (el.cmView?.rootView?.view ?? el.cmTile?.root?.view ?? el.cmView?.view);"""
+
+
 def wait_new_side(s, lines):
     """Waits until the new side shows a file of at least `lines` lines (after picking a file,
     the previous one can still be on screen for a moment)."""
@@ -777,13 +782,44 @@ try:
     to_agent(s, "What happened to your drafts?")
     eventually("the agent is told its drafts were submitted", screen,
                lambda v: "Note from Ariekei: The user submitted their review" in v and "no longer drafts" in v, timeout=60)
+    # Lines the PR changes away: commented on in the left pane; in a unified diff the card is
+    # below the deleted line, and a deleted line takes a comment by right-click too.
+    tab(s, "Review")
+    s.click(s.wait(".files [data-file='a.txt']"))
+    side_by_side(s)
+    wait_new_side(s, 12)
+    s.js(OLD_SIDE + "view.dispatch({ selection: { anchor: view.state.doc.line(10).from, head: view.state.doc.line(10).to } });")
+    label = s.text(s.wait("[data-composer] label", timeout=10))
+    contains("the composer says the lines are before the change", label, "before the change")
+    s.type(s.wait("[data-composer] input"), "Why not keep line10?")
+    s.click(s.wait("[data-add-comment]"))
+    eventually("its card is in the left pane", lambda: s.js(OLD_SIDE + "return view?.dom.querySelector('[data-draft] [data-old-side]')?.closest('[data-draft]').innerText.replace(/\\s+/g, ' ') ?? ''"),
+               lambda v: "Why not keep line10?" in v, timeout=10)
+    s.js("document.querySelector(\"[data-opt='unified']\").click()")
+    s.wait(".diff .cm-deletedLine", timeout=10)
+    below = s.js("""const line = [...document.querySelectorAll('.diff .cm-deletedLine')].find((l) => l.textContent === 'line10');
+        const card = document.querySelector('.diff [data-draft] [data-old-side]')?.closest('.ak-draft-card');
+        return line && card ? Math.round(card.getBoundingClientRect().top - line.getBoundingClientRect().bottom) : null;""")
+    print("[old side] unified: card px below the deleted line:", below)
+    check("in a unified diff its card is right below the deleted line", below is not None and 0 <= below <= 4, below)
+    s.js("""const line = [...document.querySelectorAll('.diff .cm-deletedLine')].find((l) => l.textContent === 'line10');
+        const r = line.getBoundingClientRect();
+        line.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 5 }));""")
+    s.click(s.wait("[data-code-menu] [data-comment-lines]", timeout=10))
+    label = s.text(s.wait("[data-composer] label", timeout=10))
+    contains("a deleted line takes a comment, on the old side", label, "Lines 10 · before the change")
+    press_on(s, "[data-composer] input", "Escape")
+    s.js("document.querySelector(\"[data-opt='unified']\").click()")
+    tab(s, "Terminal")
+    s.wait(".terminal:not(.hidden) .xterm", timeout=30)
     to_agent(s, "Draft a review comment on a.txt line 10: One more thing?")
     eventually("the agent drafts another", screen, lambda v: v.count("Drafted #") >= 2, timeout=60)
     to_agent(s, "Submit the review saying 'From the agent.'")
     eventually("the agent submits the review when asked", lambda: [w["body"].get("body") for w in writes() if w.get("post", "").endswith("/pulls/43/reviews")],
                lambda v: v and v[-1] == "From the agent.", timeout=60)
     agents_review = [w for w in writes() if w.get("post", "").endswith("/pulls/43/reviews")][-1]["body"]
-    equal("with its draft as a line comment", [(c["path"], c["line"]) for c in agents_review["comments"]], [("a.txt", 10)])
+    equal("with the drafts as line comments, the old side's as LEFT", sorted((c["path"], c["line"], c["side"]) for c in agents_review["comments"]),
+          [("a.txt", 10, "LEFT"), ("a.txt", 10, "RIGHT")])
     tab(s, "Review")
     s.wait(".review .marker", timeout=30)
     eventually("its drafts are gone", lambda: s.js("return document.querySelectorAll('[data-draft]').length"), lambda v: v == 0, timeout=20)

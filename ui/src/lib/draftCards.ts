@@ -4,7 +4,7 @@
 // The draft comments in the diff: each one a card (DraftCard.svelte) right below its last line
 // on the new side, where it will be on GitHub.
 
-import { StateEffect, StateField } from "@codemirror/state";
+import { StateEffect, StateField, type EditorState } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
 import { mount, unmount } from "svelte";
 import DraftCard from "../DraftCard.svelte";
@@ -23,8 +23,18 @@ export interface CardActions {
   };
 }
 
-/** The drafts on the file shown, and the commit it shows (null: the working tree). */
-export const setDraftCards = StateEffect.define<{ drafts: ReviewDraft[]; shownRev: string | null; actions: CardActions }>();
+/** The drafts on the file shown, and the commit it shows (null: the working tree); `oldRev`: the
+ *  commit of the version before the change (drafts on the old side are of it). `at` places a
+ *  card elsewhere than below its last line (`pos`, as a block widget of `side`), or not at all
+ *  (null): e.g. one on deleted lines in a unified diff, where they are no lines of the
+ *  document. */
+export const setDraftCards = StateEffect.define<{
+  drafts: ReviewDraft[];
+  shownRev: string | null;
+  oldRev?: string;
+  actions: CardActions;
+  at?: (d: ReviewDraft, state: EditorState) => { pos: number; side: number } | null;
+}>();
 
 const cards = new WeakMap<HTMLElement, ReturnType<typeof mount>>();
 
@@ -69,13 +79,15 @@ const placed = StateField.define<DecorationSet>({
     for (const e of tr.effects) {
       if (!e.is(setDraftCards)) continue;
       const doc = tr.state.doc;
-      const { drafts, shownRev, actions } = e.value;
-      const widgets = drafts
-        .filter((d) => d.toLine >= 1 && d.toLine <= doc.lines)
-        .map((d) => {
-          const widget = new Card(d, d.rev !== null && d.rev !== shownRev, actions);
-          return Decoration.widget({ widget, block: true, side: 1 }).range(doc.line(d.toLine).to);
-        });
+      const { drafts, shownRev, oldRev, actions, at } = e.value;
+      const below = (d: ReviewDraft) => (d.toLine >= 1 && d.toLine <= doc.lines ? { pos: doc.line(d.toLine).to, side: 1 } : null);
+      const widgets = drafts.flatMap((d) => {
+        const place = at ? at(d, tr.state) : below(d);
+        if (!place) return [];
+        const version = d.side === "old" ? (oldRev ?? shownRev) : shownRev;
+        const widget = new Card(d, d.rev !== null && d.rev !== version, actions);
+        return [Decoration.widget({ widget, block: true, side: place.side }).range(place.pos)];
+      });
       value = Decoration.set(widgets, true);
     }
     return value;

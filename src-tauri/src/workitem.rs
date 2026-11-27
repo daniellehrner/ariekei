@@ -1517,15 +1517,17 @@ pub fn review_file(
 /// Line ranges per path, as `(first, last)` lines of the new side.
 pub type CommentRanges = Vec<(String, Vec<(u32, u32)>)>;
 
-/// For each path, the line ranges (new side) of the PR diff at `commit` that GitHub accepts
-/// line comments on: its hunks with GitHub's three lines of context. `commit` is the PR head
-/// the drafts were made on (see `submit_review`). A renamed file's hunks are those of the
-/// rename, as GitHub shows it, not of a new file.
+/// For each path, the line ranges of the PR diff at `commit` that GitHub accepts line comments
+/// on: its hunks with GitHub's three lines of context, on the new side (`old`: the old one,
+/// numbered as the file before the change). `commit` is the PR head the drafts were made on
+/// (see `submit_review`). A renamed file's hunks are those of the rename, as GitHub shows it,
+/// not of a new file.
 pub fn comment_ranges(
     state: &AppState,
     id: i64,
     paths: &[String],
     commit: &str,
+    old: bool,
 ) -> Result<CommentRanges, String> {
     let r = review(state, id)?;
     let head = if git::commit_exists(&r.dir, commit) {
@@ -1553,8 +1555,12 @@ pub fn comment_ranges(
             let diff = git::git_str(&r.dir, &args)?;
             let ranges = git::parse_hunks(&diff)
                 .into_iter()
-                .filter(|h| h.new_lines > 0)
-                .map(|h| (h.new_start, h.new_start + h.new_lines - 1))
+                .map(|h| match old {
+                    true => (h.old_start, h.old_lines),
+                    false => (h.new_start, h.new_lines),
+                })
+                .filter(|&(_, lines)| lines > 0)
+                .map(|(start, lines)| (start, start + lines - 1))
                 .collect();
             Ok((path.clone(), ranges))
         })
@@ -1738,7 +1744,7 @@ mod tests {
 
         let paths = ["f.txt".to_owned()];
         assert_eq!(
-            comment_ranges(&app.state, id, &paths, &seen).unwrap(),
+            comment_ranges(&app.state, id, &paths, &seen, false).unwrap(),
             [("f.txt".to_owned(), vec![(1, 5)])],
             "the diff at the commit the drafts are on"
         );
@@ -1905,7 +1911,7 @@ mod tests {
         commit(&wt, "move it", "me");
         let head = crate::git::head(&wt).unwrap();
         assert_eq!(
-            comment_ranges(&app.state, task, &["new.txt".to_owned()], &head).unwrap(),
+            comment_ranges(&app.state, task, &["new.txt".to_owned()], &head, false).unwrap(),
             [("new.txt".to_owned(), vec![(17, 23)])],
             "GitHub shows a rename with one changed line, not a new file"
         );
