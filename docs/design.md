@@ -64,8 +64,10 @@ told apart in grey-scale and with colour blindness:
   yet`; its PRs and issues hang under it on a 1 px guide line, with their kind icon in the dot
   slot, and more than three fold (except those that want something) under "+N more".
 - **The star** is the user's own mark, filled in `--you`. In rows it is a hover/focus action
-  with **Remove** (the `inbox-remove` icon, for items the user added); Starred already says
-  which items are starred. The item header has the star after its title, always shown.
+  at the left, under the agent's dot, away from the scrollbar at the right edge; Starred
+  already says which items are starred. **Remove** (the `inbox-remove` icon, for items the
+  user added) is one at the right, over the end of the title line and as far in as line 2's
+  text. The item header has the star after its title, always shown.
 - **Browse** (Ctrl+K, the Browse field at the top of the Inbox) is a raised
   dialog near the top (`--w-dialog`), as tall as its results: Pull requests | Issues, a search
   field, and per hit a fixed 200 px slot with a quiet **Add** and **Start working** (which

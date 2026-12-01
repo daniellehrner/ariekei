@@ -7,8 +7,10 @@
 
   CHANGED 2026-10-17:
   - one fixed label ("Star #12") with aria-pressed; flipping the label as well announced the state twice
-  - in Inbox rows it lives in the row's hover actions only (HANDOFF D2): rows in Starred don't
+  - in Inbox rows it shows on hover and focus only (HANDOFF D2): rows in Starred don't
     repeat a star that the section already says; the item header keeps it after the title.
+  CHANGED 2026-12-01: in Inbox rows it sits at the left, under the agent's dot; at the right
+  edge a click meant for it often grabbed the scrollbar.
 -->
 <script lang="ts">
   import Icon from "./Icon.svelte";

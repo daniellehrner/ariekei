@@ -223,12 +223,14 @@
       </span>
     </button>
     <!-- Shown on hover and focus only: Starred already says which items are starred. -->
-    <span class="acts">
-      {#if row.removable}
-        <IconButton icon="inbox-remove" label="Remove {shortName(row)} from the Inbox" size={22} onclick={() => remove(row)} data-remove={row.number} />
-      {/if}
+    <span class="star-slot">
       <StarToggle starred={row.starred} name={shortName(row)} onclick={() => star(row)} data-star={row.number} />
     </span>
+    {#if row.removable}
+      <span class="acts">
+        <IconButton icon="inbox-remove" label="Remove {shortName(row)} from the Inbox" size={22} onclick={() => remove(row)} data-remove={row.number} />
+      </span>
+    {/if}
   </li>
 {/snippet}
 
@@ -407,13 +409,16 @@
   li { position: relative; }
   li.closed { opacity: 0.6; }
 
-  /* Star and Remove: on hover and focus, over the end of the title line, on the row's own
-     background so the title ends cleanly under them. */
+  /* Star and Remove, on hover and focus. The star sits at the left, under the agent's dot, where
+     no click can land on the scrollbar instead. Remove goes over the end of the title line, on
+     the row's own background so the title ends cleanly under it, and as far in from the
+     scrollbar as line 2's text. */
+  .star-slot { position: absolute; top: 24px; left: var(--sp-4); display: none; }
   .acts {
-    position: absolute; top: var(--sp-2); right: var(--sp-3); display: none; gap: 1px; padding-left: var(--sp-3);
+    position: absolute; top: var(--sp-2); right: var(--sp-3); display: none; padding: 0 var(--sp-4) 0 var(--sp-3);
     border-radius: var(--r-md); background: color-mix(in srgb, var(--text) 5%, var(--surface-1));
   }
-  li:hover > .acts, li:focus-within > .acts { display: flex; }
+  li:hover > :is(.star-slot, .acts), li:focus-within > :is(.star-slot, .acts) { display: flex; }
   li:has(> .row.active) > .acts { background: var(--surface-selected); }
 
 
@@ -440,7 +445,8 @@
     width: calc(100% - 12px); box-sizing: border-box; border: 0; border-radius: var(--r-md);
     background: transparent; color: var(--text); text-align: left; font-size: var(--fs-13);
   }
-  .row:hover { background: var(--surface-hover); }
+  /* Still hovered with the pointer on the row's star or Remove. */
+  :where(li:hover) > .row { background: var(--surface-hover); }
   .row.active { background: var(--surface-selected); box-shadow: inset 0 0 0 1px var(--you-line); }
   .row:focus-visible { outline-offset: -2px; }
   .dot { flex: none; width: 14px; padding-top: 3px; }
