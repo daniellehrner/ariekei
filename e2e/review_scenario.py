@@ -772,7 +772,7 @@ try:
     eventually("the reply goes into Bob's thread, in the review", lambda: [(w["vars"]["thread"], w["vars"]["body"], w["vars"]["review"]) for w in writes()
                                                                           if w.get("graphql") == "addPullRequestReviewThreadReply"],
                lambda v: v == [("T1", "The old name read better, I agree.", "PRR_7")], timeout=10)
-    check("then the review is submitted", writes()[-1].get("post") == "repos/owner/proj/pulls/43/reviews/7/events", writes()[-1])
+    eventually("then the review is submitted", lambda: writes()[-1], lambda w: w.get("post") == "repos/owner/proj/pulls/43/reviews/7/events", timeout=10)
     eventually("submitted drafts are gone", lambda: s.js("return document.querySelectorAll('[data-draft]').length"), lambda v: v == 0, timeout=10)
 
     # The agent learns with its next prompt that its drafts went to GitHub; asked to, it
