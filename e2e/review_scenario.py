@@ -831,7 +831,8 @@ try:
     stale = s.wait(".impact [data-stale-map]", timeout=30)
     contains("the map is a commit behind", s.text(stale), "1 newer commit")
     dom_click(s, ".impact [data-update-map]")
-    eventually("the agent maps it again at the new head", lambda: bool(s.find(".impact [data-stale-map]")), lambda v: not v, timeout=60)
-    check("the map is back", bool(s.find(".impact [data-overview]")))
+    # It clears the map first: the note goes before the overview is back.
+    eventually("the agent maps it again at the new head", lambda: (bool(s.find(".impact [data-stale-map]")), bool(s.find(".impact [data-overview]"))),
+               lambda v: v == (False, True), timeout=60)
 finally:
     s.quit()
