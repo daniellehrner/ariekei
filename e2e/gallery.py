@@ -22,7 +22,8 @@ Screens: connect, empty (nothing selected yet), overview, menu, repo-remove (its
 scope-menu, selection, drafts, submit, code-menu, ask-agent, drafts-old (a comment on a deleted line,
 side by side and unified), shortcuts, review-hidden, impact-empty
 (someone else's PR before it has an agent), impact (the map its agent makes as it starts), notice-arriving,
-notices, inbox (every section, one item starred), browse, new-task (on a fork's branch),
+notices, inbox (every section, one item starred), browse, poll-error (GitHub out of reach on a
+refresh), new-task (on a fork's branch),
 change-end (n past the last change), task (a task with the PR its agent opened), moved (its
 worktree on another branch), quit (asked before quitting stops agents' work).
 """
@@ -190,6 +191,15 @@ try:
         s.wait("[data-browse-hit='7995']", timeout=20)
         shot(s, "browse-issues")
         s.js("document.querySelector(\"[data-browse-search]\").dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    if need("poll-error"):
+        # GitHub out of reach when the user refreshes.
+        offline = os.path.join(gh_dir, "offline")
+        open(offline, "w").close()
+        click(s, ".inbox [data-refresh]")
+        s.wait(".poll-error", timeout=60)
+        shot(s, "poll-error")
+        os.remove(offline)
+        click(s, "[data-hide-poll-error]")
     if need("new-task"):
         s.click(s.wait("[data-new-task]"))
         s.type(s.wait("[data-task-branch]"), "friend:feat/evm-v2-all-opcodes")

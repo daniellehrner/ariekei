@@ -136,8 +136,11 @@ Within a section, items are ordered by their most urgent reason, then by last up
 
 The Inbox polls GitHub every 60 seconds. The **↻** button in the Inbox header refreshes now;
 its arrow turns until GitHub has answered. Polling is designed to be cheap on GitHub's API
-budget; if the budget is used up anyway, the Inbox says so and waits for GitHub's reset. If a
-refresh fails, a "Could not refresh from GitHub" line shows the error. Each search reads up to
+budget; if the budget is used up anyway, the Inbox says so and waits for GitHub's reset. If
+refreshing fails, a "Could not refresh from GitHub" line shows the error: when the ↻ you
+pressed failed, or the next poll failed too (a single failed poll, such as a connection that
+timed out, says nothing; the next one usually gets through). Its **×** hides it until GitHub
+answers again. Each search reads up to
 1000 pull requests (and 500 issues); an item past that stays in the Inbox as it was. After
 `gh auth switch`, the Inbox follows the new login from the next ↻ (or within ten minutes).
 
@@ -905,7 +908,9 @@ activity, a grey bar for lifecycle news.
 
 - **"Could not connect"**: the folder is not a git clone, or the clone has no GitHub remote,
   or `gh` is not logged in.
-- **"Could not refresh from GitHub"**: check `gh auth status` and your network. If GitHub's API
+- **"Could not refresh from GitHub"**: check `gh auth status` and your network (an error such
+  as `dial tcp …: i/o timeout` means GitHub could not be reached). It goes by itself once a
+  poll gets through, and **×** hides it until then. If GitHub's API
   budget is used up, the Inbox says so and waits for the reset. A repository renamed or moved
   to another owner on GitHub is followed by itself, and your clone's remote is pointed at the
   new name (GitHub redirects the old one only until another repository takes it); one that is

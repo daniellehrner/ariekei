@@ -290,6 +290,17 @@ def log_call(argv):
 
 def main(argv):
     log_call(argv)
+    # While $FAKE_GH_DIR/offline exists, GitHub can't be reached; $FAKE_GH_DIR/blips holds how
+    # many more of the Inbox's searches fail so (each, one poll).
+    blips = os.path.join(DIR, "blips")
+    searching = any("search(query:" in a for a in argv)
+    left = int(open(blips).read() or 0) if searching and os.path.exists(blips) else 0
+    blip = left > 0
+    if blip:
+        open(blips, "w").write(str(left - 1))
+    if blip or os.path.exists(os.path.join(DIR, "offline")):
+        print('Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout', file=sys.stderr)
+        return 1
     # While $FAKE_GH_DIR/rate-limited exists, GitHub's API budget is used up (resetting in two
     # minutes); `gh api rate_limit` itself always answers, as on GitHub.
     if argv[:3] == ["api", "--include", "rate_limit"]:

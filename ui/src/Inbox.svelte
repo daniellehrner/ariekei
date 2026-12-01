@@ -24,6 +24,7 @@
     loaded,
     selected,
     error,
+    onhideerror,
     collapsed,
     ontoggle,
     onselect,
@@ -42,6 +43,8 @@
     loaded: boolean;
     selected: number | null;
     error: string | null;
+    /// Closes the error (until GitHub answers again).
+    onhideerror: () => void;
     collapsed: boolean;
     ontoggle: () => void;
     onselect: (id: number) => void;
@@ -305,7 +308,8 @@
   {#if error}
     <div class="poll-error" role="status" title={error}>
       <Icon name="warning" size={14} />
-      <span><strong>Could not refresh from GitHub.</strong> <span class="muted">{error}</span></span>
+      <span class="poll-text"><strong>Could not refresh from GitHub.</strong> <span class="muted">{error}</span></span>
+      <IconButton icon="x" label="Close until GitHub answers again" size={20} onclick={onhideerror} data-hide-poll-error />
     </div>
   {/if}
 
@@ -382,12 +386,14 @@
   .browse-field:hover { border-color: var(--border-strong); }
   .browse-field .placeholder { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .poll-error {
-    margin: 0 var(--sp-4) var(--sp-4); display: flex; gap: var(--sp-4); padding: var(--sp-4) var(--sp-5);
+    margin: 0 var(--sp-4) var(--sp-4); display: flex; align-items: flex-start; gap: var(--sp-4); padding: var(--sp-4) var(--sp-3) var(--sp-4) var(--sp-5);
     border-radius: var(--r-md); background: var(--warn-bg); font-size: var(--fs-12); line-height: var(--lh-12);
-    overflow: hidden; max-height: 54px;
   }
-  .poll-error :global(svg) { color: var(--warn); margin-top: 2px; }
+  .poll-error > :global(svg) { flex: none; color: var(--warn); margin-top: 2px; }
   .poll-error strong { font-weight: var(--fw-semibold); }
+  /* Whole lines, up to four (the whole error is its tooltip). */
+  .poll-text { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
+  .poll-error :global([data-hide-poll-error]) { margin: -2px 0; }
   .muted { color: var(--text-muted); }
 
   .sections, .skeleton { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: var(--sp-6); }

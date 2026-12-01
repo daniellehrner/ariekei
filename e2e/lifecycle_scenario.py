@@ -147,6 +147,31 @@ try:
     refresh(s)
     eventually("the message goes once GitHub answers again", lambda: poll_error(s), lambda v: v == "")
 
+    # --- GitHub out of reach: one failed poll is a blip and says nothing; a lasting failure
+    # is said, and closing it hides it until GitHub answers again ---
+    s.js("""window.__sawPollError = false;
+      new MutationObserver(() => { if (document.querySelector('.poll-error')) window.__sawPollError = true; })
+        .observe(document.body, { subtree: true, childList: true });""")
+    blips = os.path.join(gh_dir, "blips")
+    open(blips, "w").write("1")
+    eventually("a poll fails once", lambda: open(blips).read(), lambda v: v == "0", timeout=20)
+    time.sleep(7)  # two more polls (ARIEKEI_POLL_SECS=3), which get through
+    check("one failed poll says nothing", not s.js("return window.__sawPollError"))
+    offline = os.path.join(gh_dir, "offline")
+    open(offline, "w").close()
+    message = eventually("a lasting failure is said", lambda: poll_error(s), lambda v: "i/o timeout" in v)
+    print("[offline]", " ".join(message.split()))
+    s.js("document.querySelector('[data-hide-poll-error]').click()")
+    eventually("closing it hides it", lambda: poll_error(s), lambda v: v == "", timeout=5)
+    time.sleep(7)
+    check("it stays hidden while GitHub is still out of reach", poll_error(s) == "", poll_error(s))
+    os.remove(offline)
+    time.sleep(7)
+    open(offline, "w").close()
+    eventually("after GitHub answered, the next lasting failure is said again", lambda: poll_error(s), lambda v: "i/o timeout" in v)
+    os.remove(offline)
+    eventually("and goes once GitHub answers", lambda: poll_error(s), lambda v: v == "")
+
     # --- a tracked issue disappears from GitHub (deleted, transferred): polling goes on ---
     select_row(s, 6)
     s.wait(".item header .title", timeout=30, text="Old idea")

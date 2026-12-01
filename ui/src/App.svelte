@@ -29,9 +29,11 @@
   let pollError: string | null = $state(null);
   // The last poll of each private mirror of the repo that failed (by its id).
   let mirrorErrors: Record<number, string> = $state({});
+  // The user closed the Inbox's error: hidden until a poll gets through again or they refresh.
+  let errorHidden = $state(false);
   // What the Inbox says could not be refreshed: the repo's error, else a mirror's.
   const shownError = $derived(
-    pollError ??
+    errorHidden ? null : pollError ??
       Object.entries(mirrorErrors)
         .map(([id, message]) => `${repo?.mirrors.find((m) => m.id === Number(id))?.name ?? "a mirror"}: ${message}`)
         .at(0) ??
@@ -72,6 +74,7 @@
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   function refresh() {
     refreshing = true;
+    errorHidden = false;
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => (refreshing = false), 120_000);
     api.refresh().catch((e) => {
@@ -162,6 +165,7 @@
     selected = null;
     pollError = null;
     mirrorErrors = {};
+    errorHidden = false;
     refreshing = false;
     selected = await api.selectedItem();
     reload();
@@ -214,6 +218,7 @@
         if (e.payload === repo.id) pollError = null;
         else if (repo.mirrors.some((m) => m.id === e.payload)) delete mirrorErrors[e.payload];
         else return;
+        errorHidden = false;
         refreshing = false;
         reload();
       }),
@@ -246,7 +251,7 @@
 {:else if repo}
   {#key repo.id}
   <div class="app">
-    <Inbox {repo} {rows} {loaded} {selected} error={shownError} {collapsed} ontoggle={toggleInbox} onselect={select} onrefresh={refresh} {refreshing} onadded={reload}
+    <Inbox {repo} {rows} {loaded} {selected} error={shownError} onhideerror={() => (errorHidden = true)} {collapsed} ontoggle={toggleInbox} onselect={select} onrefresh={refresh} {refreshing} onadded={reload}
       onswitch={show} onconnect={() => (connecting = true)} onremoved={removed} onmirrors={reloadRepo} bind:creating={creatingTask} />
     {#if current}
       <WorkItem row={current} {repo} viewer={repo.viewer} onchanged={reload} onopen={select} />

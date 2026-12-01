@@ -100,6 +100,7 @@ fn run(app: AppHandle, wake: Receiver<()>) {
     }
     let mut count: u32 = 0;
     let mut asked = false;
+    let mut failing = Failing::default();
     loop {
         let state = app.state::<crate::AppState>();
         let full = asked || count.is_multiple_of(FULL_EVERY);
@@ -118,7 +119,10 @@ fn run(app: AppHandle, wake: Receiver<()>) {
         });
         for repo in repos.collect::<Vec<_>>() {
             match poll_following_moves(&state, &repo, full) {
-                Ok(()) => state.events.inbox_changed(repo.id),
+                Ok(()) => {
+                    failing.succeeded(repo.id);
+                    state.events.inbox_changed(repo.id);
+                }
                 Err(error) => {
                     let (message, until_reset) = poll_failure(error);
                     wait = wait.max(until_reset.unwrap_or_default());
@@ -127,7 +131,9 @@ fn run(app: AppHandle, wake: Receiver<()>) {
                         repo.owner,
                         repo.name
                     );
-                    state.events.inbox_error(repo.id, &message);
+                    if failing.failed(repo.id, asked || until_reset.is_some()) {
+                        state.events.inbox_error(repo.id, &message);
+                    }
                 }
             }
         }
@@ -138,6 +144,26 @@ fn run(app: AppHandle, wake: Receiver<()>) {
         };
         // Coalesce a burst of refresh requests into one poll.
         while wake.try_recv().is_ok() {}
+    }
+}
+
+/// The repos whose last polls failed, and how many in a row.
+#[derive(Default)]
+struct Failing(std::collections::HashMap<i64, u32>);
+
+impl Failing {
+    fn succeeded(&mut self, repo: i64) {
+        self.0.remove(&repo);
+    }
+
+    /// Counts a failed poll of `repo`; whether the Inbox should say so. One failed poll is
+    /// mostly a blip (a connection that timed out, GitHub's 502) the next poll is past, so it
+    /// says so from the second in a row, or at once when `now` (the user asked for this poll,
+    /// or the rate limit makes the next one wait).
+    fn failed(&mut self, repo: i64, now: bool) -> bool {
+        let streak = self.0.entry(repo).or_default();
+        *streak += 1;
+        now || *streak >= 2
     }
 }
 
@@ -529,6 +555,23 @@ pub fn role_of(pr: &PrSummary, viewer: &str, found: &Found) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_failed_poll_goes_unsaid_unless_asked_for_or_rate_limited() {
+        let mut failing = Failing::default();
+        assert!(!failing.failed(1, false), "a blip");
+        assert!(failing.failed(1, false), "the next poll failed too");
+        assert!(failing.failed(1, false));
+        failing.succeeded(1);
+        assert!(!failing.failed(1, false), "past again: a new blip");
+        // Each repo (a mirror is one) counts its own.
+        assert!(!failing.failed(2, false));
+        failing.succeeded(1);
+        assert!(
+            failing.failed(1, true),
+            "a refresh the user asked for, or the rate limit"
+        );
+    }
 
     #[test]
     fn details_are_fetched_again_only_when_the_pr_changed_or_its_checks_run() {
