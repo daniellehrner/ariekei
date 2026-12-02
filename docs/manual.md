@@ -941,11 +941,14 @@ activity, a grey bar for lifecycle news.
   conversations resume when you open their items again.
 
   The real-time limit: WebKitGTK before 2.54 runs some of its threads in real time, and Linux
-  kills a process whose real-time thread runs too long (200 ms) without pausing. WebKit avoids
-  that by being warned at 80 % of the limit and taking its threads out of real time. Started
-  from the desktop, Ariekei inherits a limit without that warning, so it sets the limit as
-  WebKit would, also for its WebKit processes, and logs when WebKit was warned ("a real-time
-  thread of … ran 160 ms without blocking").
+  kills a process whose real-time thread runs too long (200 ms) without pausing. WebKit is
+  warned at 80 % of the limit, but takes its threads out of real time only once its main
+  thread gets to it, which can be too late. So Ariekei takes them out of real time itself,
+  within a second of WebKit making them real time, in Ariekei and its WebKit processes ("took
+  ReceiveQueue (…) of Ariekei out of real time" in the log); WebKitGTK 2.54 no longer uses
+  real time at all. For that second the warning stays: started from the desktop, Ariekei
+  inherits a limit without it, so it sets the limit as WebKit would and logs when a thread
+  was warned ("a real-time thread of … ran 160 ms without blocking").
 - **A window turned grey**: its page (WebKit runs it in a process of its own) ended, e.g. over
   WebKit's memory limit. Ariekei logs why ("the page of window … ended") and, on Linux 6.15 or
   later, how its process ended ("the page process (pid …) was ended by signal 9 (SIGKILL…)",

@@ -9,8 +9,8 @@
 //! ended (a signal, or its exit status) is logged too (`pages`).
 //!
 //! On Linux, WebKitGTK before 2.54 runs some of its threads in real time, and the kernel kills
-//! a process whose real-time thread runs too long: Ariekei sets the limit so that WebKit is told
-//! first (`realtime`).
+//! a process whose real-time thread runs too long: Ariekei takes those threads out of real time
+//! (`realtime`).
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
@@ -95,35 +95,136 @@ fn child_command(stat: &str, parent: u32) -> Option<&str> {
 #[cfg(target_os = "linux")]
 fn children(wanted: impl Fn(&str) -> bool) -> Vec<(u32, String)> {
     let ariekei = std::process::id();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+    listed_children()
+        .unwrap_or_else(every_process)
+        .into_iter()
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             let command = child_command(&stat, ariekei).filter(|c| wanted(c))?;
             Some((pid, command.to_owned()))
         })
         .collect()
 }
 
+/// The pids of Ariekei's children, from its threads' `children` files (a thread lists the
+/// children it started): far cheaper than going through every process. `None` when the kernel
+/// keeps no such files.
+#[cfg(target_os = "linux")]
+fn listed_children() -> Option<Vec<u32>> {
+    // The main thread's is there as long as Ariekei runs, if the kernel keeps them.
+    let main = format!("/proc/self/task/{}/children", std::process::id());
+    if !std::path::Path::new(&main).exists() {
+        return None;
+    }
+    let threads = std::fs::read_dir("/proc/self/task").ok()?;
+    Some(
+        threads
+            .flatten()
+            // Not there: the thread ended.
+            .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
+            .flat_map(|listed| {
+                listed
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect(),
+    )
+}
+
+/// The pid of every process.
+#[cfg(target_os = "linux")]
+fn every_process() -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 /// WebKitGTK before 2.54 runs some threads in real time (SCHED_RR, through rtkit), in Ariekei
 /// and in its WebKit processes. A real-time thread that runs for RLIMIT_RTTIME's hard limit
 /// (rtkit's 200 ms) without blocking gets its whole process killed with SIGKILL. At the soft
-/// limit the kernel sends SIGXCPU first, on which WebKit takes its threads out of real time.
-/// WebKit sets the soft limit to 80 % of the hard one, but only when it lowers the hard limit
-/// itself. An app that GNOME starts inherits gnome-shell's limits, 200 ms soft and hard, which
-/// WebKit leaves as they are: no SIGXCPU, and the kernel kills. So Ariekei sets the soft limit
-/// as WebKit would: for itself at the start (its WebKit processes inherit it), and every few
-/// seconds again for itself and its WebKit processes, as the kernel raises the soft limit by a
-/// second with each SIGXCPU.
+/// limit the kernel sends SIGXCPU first, on which WebKit takes its threads out of real time,
+/// but only later, on its main thread: when that does not get to it in the 40 ms until the
+/// hard limit, the kernel kills all the same. So Ariekei takes WebKit's threads out of real
+/// time itself, every second, from a thread of its own (WebKit 2.54 no longer runs any in
+/// real time).
+///
+/// For a thread WebKit made real time since, the soft limit stays. WebKit sets it to 80 % of
+/// the hard one, but only when it lowers the hard limit itself. An app that GNOME starts
+/// inherits gnome-shell's limits, 200 ms soft and hard, which WebKit leaves as they are: no
+/// SIGXCPU, and the kernel kills. So Ariekei sets the soft limit as WebKit would: for itself at
+/// the start (its WebKit processes inherit it), and every second again for itself and its
+/// WebKit processes, as the kernel raises the soft limit by a second with each SIGXCPU.
 #[cfg(target_os = "linux")]
 mod realtime {
     use std::time::Duration;
 
-    /// How often the limits are set again.
-    const EVERY: Duration = Duration::from_secs(10);
+    /// How often threads are taken out of real time and the limits set again.
+    const EVERY: Duration = Duration::from_secs(1);
+
+    /// Whether scheduling policy `policy`, as sched_getscheduler(2) gives it, is real time.
+    pub(super) fn real_time(policy: libc::c_int) -> bool {
+        matches!(
+            policy & !libc::SCHED_RESET_ON_FORK,
+            libc::SCHED_RR | libc::SCHED_FIFO
+        )
+    }
+
+    /// Takes the real-time threads of process `pid` out of real time. Returns those it took, as
+    /// "name (thread id)".
+    pub(super) fn demote(pid: u32) -> Vec<String> {
+        let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            // Gone, e.g.
+            return Vec::new();
+        };
+        threads
+            .flatten()
+            .filter_map(|thread| {
+                let tid: libc::pid_t = thread.file_name().to_str()?.parse().ok()?;
+                // SAFETY: sched_getscheduler(2) on a thread id.
+                if !real_time(unsafe { libc::sched_getscheduler(tid) }) {
+                    return None;
+                }
+                let normal = libc::sched_param { sched_priority: 0 };
+                // SAFETY: sched_setscheduler(2) with a valid sched_param. Taking a thread of
+                // one's own out of real time needs no privilege (WebKit does it so too).
+                let set = unsafe {
+                    libc::sched_setscheduler(
+                        tid,
+                        libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
+                        &normal,
+                    )
+                };
+                if set < 0 {
+                    // Ended, e.g.
+                    tracing::debug!(
+                        "cannot take thread {tid} out of real time: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    return None;
+                }
+                let name = std::fs::read_to_string(thread.path().join("comm")).unwrap_or_default();
+                Some(format!("{} ({tid})", name.trim_end()))
+            })
+            .collect()
+    }
+
+    /// Takes the real-time threads of process `pid`, named `what`, out of real time, and logs
+    /// those it took.
+    fn take_out(pid: u32, what: &str) {
+        let taken = demote(pid);
+        if !taken.is_empty() {
+            tracing::info!(
+                "took {} of {what} out of real time: WebKitGTK before 2.54 runs them in real \
+                 time, and the kernel kills a process whose real-time thread runs 200 ms without \
+                 blocking",
+                taken.join(", ")
+            );
+        }
+    }
 
     /// The soft limit (µs) that comes before hard limit `hard`, if soft limit `soft` does not.
     pub(super) fn lowered(soft: u64, hard: u64) -> Option<u64> {
@@ -180,9 +281,9 @@ mod realtime {
     fn again(pid: u32, what: &str) {
         match guard(pid) {
             Ok(Some(had)) if had.rlim_cur > had.rlim_max => tracing::warn!(
-                "a real-time thread of {what} ran {} ms without blocking: WebKit took its \
-                 threads out of real time (SIGXCPU) before the kernel would have killed it; its \
-                 real-time limit (RLIMIT_RTTIME) is set again",
+                "a real-time thread of {what} ran {} ms without blocking and was warned \
+                 (SIGXCPU) before the kernel would have killed it; its real-time limit \
+                 (RLIMIT_RTTIME) is set again",
                 had.rlim_max / 5 * 4 / 1000
             ),
             Ok(Some(had)) => tracing::info!(
@@ -201,8 +302,8 @@ mod realtime {
         match guard(0) {
             Ok(Some(had)) => tracing::info!(
                 "real-time limit (RLIMIT_RTTIME) {} µs: its soft limit is set to {} µs (from {} \
-                 µs), so that WebKit takes a real-time thread that runs too long out of real \
-                 time (SIGXCPU) before the kernel kills Ariekei",
+                 µs), so that a real-time thread that runs too long is warned (SIGXCPU) before \
+                 the kernel kills Ariekei",
                 had.rlim_max,
                 had.rlim_max / 5 * 4,
                 had.rlim_cur
@@ -211,18 +312,22 @@ mod realtime {
             Err(e) => tracing::warn!("cannot set the real-time limit (RLIMIT_RTTIME): {e}"),
         }
         let started = std::thread::Builder::new()
-            .name("realtime limit".into())
+            .name("realtime guard".into())
             .spawn(|| {
+                let ariekei = std::process::id();
                 loop {
                     std::thread::sleep(EVERY);
+                    take_out(ariekei, "Ariekei");
                     again(0, "Ariekei");
                     for (pid, command) in super::children(|c| c.starts_with("WebKit")) {
-                        again(pid, &format!("{command} (pid {pid})"));
+                        let what = format!("{command} (pid {pid})");
+                        take_out(pid, &what);
+                        again(pid, &what);
                     }
                 }
             });
         if let Err(e) = started {
-            tracing::warn!("cannot keep the real-time limit set: {e}");
+            tracing::warn!("cannot keep WebKit's threads out of real time: {e}");
         }
     }
 }
@@ -369,6 +474,93 @@ mod tests {
         );
         assert_eq!(child_command(") 7 ( S 424861", 424861), None);
         assert_eq!(child_command("", 424861), None);
+    }
+
+    #[test]
+    fn a_child_is_found_by_its_command_name() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let found = children(|command| command == "sleep");
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(found.contains(&(pid, "sleep".to_owned())), "{found:?}");
+        assert!(found.iter().all(|(_, command)| command == "sleep"));
+    }
+
+    #[test]
+    fn real_time_is_round_robin_or_first_in_first_out() {
+        let real_time = realtime::real_time;
+        assert!(real_time(libc::SCHED_RR));
+        assert!(real_time(libc::SCHED_RR | libc::SCHED_RESET_ON_FORK));
+        assert!(real_time(libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK));
+        assert!(!real_time(libc::SCHED_OTHER));
+        assert!(!real_time(libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK));
+        assert!(!real_time(libc::SCHED_BATCH));
+        assert!(!real_time(libc::SCHED_IDLE));
+        // sched_getscheduler(2) failed.
+        assert!(!real_time(-1));
+    }
+
+    #[test]
+    fn a_real_time_thread_is_taken_out_of_real_time() {
+        fn policy(pid: u32) -> libc::c_int {
+            // SAFETY: sched_getscheduler(2) on a thread id.
+            unsafe { libc::sched_getscheduler(pid as libc::pid_t) }
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let before = realtime::demote(pid);
+        // rtkit makes it real time, as WebKit has it do. It does so only for a process whose
+        // real-time limit it allows (lowering a limit needs no privilege).
+        let limit = libc::rlimit {
+            rlim_cur: 160_000,
+            rlim_max: 200_000,
+        };
+        // SAFETY: prlimit(2) with a valid rlimit.
+        let limited = unsafe {
+            libc::prlimit(
+                pid as libc::pid_t,
+                libc::RLIMIT_RTTIME,
+                &limit,
+                std::ptr::null_mut(),
+            )
+        } == 0;
+        let made = limited
+            && std::process::Command::new("busctl")
+                .args([
+                    "call",
+                    "--system",
+                    "org.freedesktop.RealtimeKit1",
+                    "/org/freedesktop/RealtimeKit1",
+                    "org.freedesktop.RealtimeKit1",
+                    "MakeThreadRealtimeWithPID",
+                    "ttu",
+                    &pid.to_string(),
+                    &pid.to_string(),
+                    "1",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success());
+        let real = made && realtime::real_time(policy(pid));
+        let taken = realtime::demote(pid);
+        let after = policy(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(before.is_empty(), "{before:?}");
+        if !real {
+            // No rtkit here (e.g. CI).
+            assert!(taken.is_empty(), "{taken:?}");
+            return;
+        }
+        assert_eq!(taken, [format!("sleep ({pid})")]);
+        assert_eq!(after & !libc::SCHED_RESET_ON_FORK, libc::SCHED_OTHER);
     }
 
     #[test]
