@@ -9,20 +9,23 @@ import type { Hunk } from "./gitDiff";
 import type { ImpactShown } from "./impact";
 import type { ReviewDraft } from "./reviewComments";
 
-/** How the drafts go to GitHub: line comments, listed in the review's text (`folded`), or
- *  replies in their threads; `drafts` are the ones that go. */
+/** How the drafts go to GitHub: line comments, or replies in their threads; `drafts` are the
+ *  ones that go. Nothing goes into the review's text instead: a draft GitHub would not take on
+ *  its lines is a `problem` (saying what to do), and the review does not go while there are any. */
 export interface ReviewPlan {
   line: number;
-  folded: number;
   replies: number;
+  /** The commit the review goes on: the one its line drafts were written on. */
   commit: string;
+  /** The PR's head on GitHub: newer than `commit` when the author pushed since the drafts. */
+  prHead: string;
   drafts: number[];
+  problems: string[];
 }
 
 export interface Submitted {
   url: string;
   line: number;
-  folded: number;
   replies: number;
 }
 import type { ReviewFile } from "./review";

@@ -9,6 +9,7 @@
 use crate::AppState;
 use crate::github::{LineComment, ThreadReply};
 use crate::store::{DraftAnchor, ReviewDraft, ThreadRef};
+use crate::workitem::InPr;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -42,17 +43,21 @@ pub fn delete(state: &AppState, id: i64, drafts: &[i64]) -> Result<(), String> {
 
 // --- submitting ----------------------------------------------------------------------
 
-/// How a review's drafts go to GitHub: line comments where GitHub takes them, the rest listed
-/// in the review's text (`folded`), replies into their threads.
+/// How a review's drafts go to GitHub: line comments, and replies into their threads. Nothing
+/// goes into the review's text instead: a draft GitHub would not take on its lines stops the
+/// review (`problems`), with what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub line: Vec<LineComment>,
-    pub folded: Vec<ReviewDraft>,
     pub replies: Vec<ThreadReply>,
-    /// The PR's head commit the review is of.
+    /// The commit the review goes on: the one its line drafts were written on (see
+    /// `review_commit`).
     pub commit: String,
     /// The drafts submitted.
     pub drafts: Vec<ReviewDraft>,
+    /// Why drafts cannot go on their lines, each saying what to do. The review does not go
+    /// while there are any.
+    pub problems: Vec<String>,
 }
 
 /// Line ranges GitHub takes line comments on, per path, on each side of the diff
@@ -63,18 +68,108 @@ pub struct Ranges {
     pub old: HashMap<String, Vec<(u32, u32)>>,
 }
 
-/// GitHub takes a line comment only on lines of the PR's diff at its head commit (`ranges`:
-/// its hunks with the 3 lines around them): on the new side at `commit`, on the old side at
-/// `base` (the version before the change), as LEFT comments. A draft made on another version
-/// of the file, or outside the hunks, goes into the review's text. A reply goes into its
-/// thread, wherever that is.
+/// A commit as people read it.
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(8)]
+}
+
+/// A draft as the problems name it: its id, file and lines.
+fn named(d: &ReviewDraft) -> String {
+    let at = &d.anchor;
+    let file = at.path.rsplit('/').next().unwrap_or(&at.path);
+    let lines = match at.from_line == at.to_line {
+        true => at.to_line.to_string(),
+        false => format!("{}–{}", at.from_line, at.to_line),
+    };
+    let before = if at.old() { " (before the change)" } else { "" };
+    format!("#{} on {file}:{lines}{before}", d.id)
+}
+
+/// "#1", "#1 and #2", "#1, #2 and #3".
+fn ids(drafts: &[&ReviewDraft]) -> String {
+    let ids: Vec<String> = drafts.iter().map(|d| format!("#{}", d.id)).collect();
+    match ids.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// The commit a review of `drafts` goes on. GitHub takes a review's line comments on one
+/// commit of the PR: the one its drafts on the version after the change were written on, even
+/// when the author pushed since (GitHub carries them over to the newer head). With drafts on
+/// the version before the change only, the head the Review tab shows (`shown`); without line
+/// drafts, `fallback`. Drafts on uncommitted changes, or on several commits, stop the review.
+pub fn review_commit(
+    drafts: &[ReviewDraft],
+    shown: &str,
+    fallback: &str,
+) -> Result<String, Vec<String>> {
+    let lines: Vec<&ReviewDraft> = drafts.iter().filter(|d| d.reply_to.is_none()).collect();
+    let mut problems: Vec<String> = lines
+        .iter()
+        .filter(|d| !d.anchor.old() && d.anchor.rev.is_none())
+        .map(|d| {
+            format!(
+                "{} is on uncommitted changes in the worktree, which GitHub does not have. \
+                 Commit them, or remove the draft and write it again on the PR's last commit \
+                 (pick it in the Review tab's scope).",
+                named(d)
+            )
+        })
+        .collect();
+    let mut on: Vec<(&str, Vec<&ReviewDraft>)> = vec![];
+    for d in lines.iter().filter(|d| !d.anchor.old()) {
+        let Some(rev) = d.anchor.rev.as_deref() else {
+            continue;
+        };
+        match on.iter_mut().find(|(r, _)| *r == rev) {
+            Some((_, these)) => these.push(d),
+            None => on.push((rev, vec![d])),
+        }
+    }
+    if on.len() > 1 {
+        let versions: Vec<String> = on
+            .iter()
+            .map(|(rev, these)| format!("{} on {}", ids(these), short(rev)))
+            .collect();
+        let elsewhere: Vec<&ReviewDraft> = on
+            .iter()
+            .filter(|(rev, _)| *rev != shown)
+            .flat_map(|(_, these)| these.iter().copied())
+            .collect();
+        let them = if elsewhere.len() == 1 { "it" } else { "them" };
+        problems.push(format!(
+            "The drafts are on different versions of the PR ({}), and a review goes on one. \
+             Remove {} and write {them} again on {}, the version the Review tab shows (or ask \
+             the agent to move {them}).",
+            versions.join("; "),
+            ids(&elsewhere),
+            short(shown)
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(match on.first() {
+        Some((rev, _)) => (*rev).to_owned(),
+        None if !lines.is_empty() => shown.to_owned(),
+        None => fallback.to_owned(),
+    })
+}
+
+/// GitHub takes a line comment only on lines of the PR's diff at the review's `commit`
+/// (`ranges`: its hunks with the 3 lines around them): on the new side at `commit`, on the old
+/// side at `base` (the version before the change, where that diff starts), as LEFT comments.
+/// Any other draft is a problem that stops the review. A reply goes into its thread, wherever
+/// that is.
 pub fn classify(drafts: Vec<ReviewDraft>, commit: &str, base: &str, ranges: &Ranges) -> Plan {
     let mut plan = Plan {
         line: vec![],
-        folded: vec![],
         replies: vec![],
         commit: commit.to_owned(),
         drafts: vec![],
+        problems: vec![],
     };
     for d in drafts {
         if let Some(r) = &d.reply_to {
@@ -82,62 +177,85 @@ pub fn classify(drafts: Vec<ReviewDraft>, commit: &str, base: &str, ranges: &Ran
                 thread: r.thread.clone(),
                 body: d.text.trim().to_owned(),
             });
+            plan.drafts.push(d);
+            continue;
+        }
+        let at = &d.anchor;
+        let (side, version, ranges) = match at.old() {
+            true => ("LEFT", base, &ranges.old),
+            false => ("RIGHT", commit, &ranges.new),
+        };
+        let hunks = ranges.get(&at.path).filter(|r| !r.is_empty());
+        let in_hunk = hunks.is_some_and(|r| {
+            r.iter()
+                .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
+        });
+        let rev = match at.rev.as_deref() {
+            Some(rev) => short(rev),
+            None => "uncommitted changes",
+        };
+        let elsewhere = at.rev.as_deref() != Some(version);
+        let problem = if elsewhere && at.old() {
+            Some(format!(
+                "{} is on the version before the change as it was at {}, but the PR's diff at \
+                 {} starts at {} (the base branch was merged into it since). Remove it and \
+                 write it again in the Review tab as it is now.",
+                named(&d),
+                rev,
+                short(commit),
+                short(base)
+            ))
+        } else if elsewhere {
+            Some(format!(
+                "{} is on {}, not on {}, which the review goes on. Remove it and write it again \
+                 on {}.",
+                named(&d),
+                rev,
+                short(commit),
+                short(commit)
+            ))
+        } else if hunks.is_none() {
+            Some(format!(
+                "{} is in a file this PR does not change, and GitHub takes line comments only on \
+                 the PR's diff. Remove it and say it in the summary instead.",
+                named(&d)
+            ))
+        } else if !in_hunk && at.old() {
+            Some(format!(
+                "{} is not on a deleted line or within 3 lines of one, which is where GitHub \
+                 takes comments on the version before the change. Remove it and comment on the \
+                 deleted lines it is about, or say it in the summary instead.",
+                named(&d)
+            ))
+        } else if !in_hunk {
+            Some(format!(
+                "{} is not on a changed line or within 3 lines of one, which is where GitHub \
+                 takes line comments. Remove it and comment on the changed lines it is about, \
+                 or say it in the summary instead.",
+                named(&d)
+            ))
         } else {
-            let at = &d.anchor;
-            let (side, version, ranges) = match at.old() {
-                true => ("LEFT", base, &ranges.old),
-                false => ("RIGHT", commit, &ranges.new),
-            };
-            let in_hunk = ranges.get(&at.path).is_some_and(|r| {
-                r.iter()
-                    .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
-            });
-            if at.rev.as_deref() == Some(version) && in_hunk {
-                plan.line.push(LineComment {
-                    path: at.path.clone(),
-                    line: at.to_line,
-                    start_line: (at.from_line < at.to_line).then_some(at.from_line),
-                    side: side.into(),
-                    body: d.text.trim().to_owned(),
-                });
-            } else {
-                plan.folded.push(d.clone());
-            }
+            None
+        };
+        match problem {
+            Some(problem) => plan.problems.push(problem),
+            None => plan.line.push(LineComment {
+                path: at.path.clone(),
+                line: at.to_line,
+                start_line: (at.from_line < at.to_line).then_some(at.from_line),
+                side: side.into(),
+                body: d.text.trim().to_owned(),
+            }),
         }
         plan.drafts.push(d);
     }
     plan
 }
 
-/// The review's text: the summary, then the drafts that could not be line comments.
-pub fn review_body(summary: &str, folded: &[ReviewDraft]) -> String {
-    let mut parts = vec![summary.trim().to_owned()];
-    if !folded.is_empty() {
-        let items: Vec<String> = folded
-            .iter()
-            .map(|d| {
-                let at = &d.anchor;
-                let lines = if at.from_line == at.to_line {
-                    at.to_line.to_string()
-                } else {
-                    format!("{}-{}", at.from_line, at.to_line)
-                };
-                format!(
-                    "- `{}:{lines}`{} — {}",
-                    at.path,
-                    if at.old() { " (before the change)" } else { "" },
-                    d.text.trim().replace('\n', "\n  ")
-                )
-            })
-            .collect();
-        parts.push(items.join("\n"));
-    }
-    parts.retain(|p| !p.is_empty());
-    parts.join("\n\n")
-}
-
-/// How item `id`'s drafts (`only` those, if given) would go to GitHub, at the PR's head
-/// `commit` (by default the one GitHub has now).
+/// How item `id`'s drafts (`only` those, if given) would go to GitHub: on the commit they were
+/// written on (see `review_commit`), checked against the PR on GitHub. Without line drafts the
+/// review is of `commit` (the PR's head as the user's form showed it), by default the head
+/// GitHub has now.
 pub fn plan(
     state: &AppState,
     id: i64,
@@ -154,14 +272,66 @@ pub fn plan(
         .into_iter()
         .filter(|d| only.is_none_or(|ids| ids.contains(&d.id)))
         .collect();
-    let commit = match commit.filter(|c| !c.is_empty()) {
-        Some(c) => c.to_owned(),
-        None => crate::workitem::summary(&item)?.head_sha,
+    let pr_head = crate::workitem::summary(&item)?.head_sha;
+    let fallback = commit
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| pr_head.clone());
+    let lines: Vec<&ReviewDraft> = drafts.iter().filter(|d| d.reply_to.is_none()).collect();
+    let stopped = |commit: String, problems: Vec<String>| Plan {
+        line: vec![],
+        replies: vec![],
+        commit,
+        drafts: drafts.clone(),
+        problems,
     };
+    if lines.is_empty() {
+        return Ok(classify(drafts.clone(), &fallback, "", &Ranges::default()));
+    }
+    let (dir, _, shown) = crate::workitem::review_range(state, id)?;
+    let commit = match review_commit(&drafts, &shown, &fallback) {
+        Ok(commit) => commit,
+        Err(problems) => return Ok(stopped(fallback, problems)),
+    };
+    if !crate::git::commit_exists(&dir, &commit) {
+        return Ok(stopped(
+            commit.clone(),
+            vec![format!(
+                "{}, the version {} are on, is no longer in the clone. Remove them and write \
+                 them again on {}, the version the Review tab shows.",
+                short(&commit),
+                ids(&lines),
+                short(&shown)
+            )],
+        ));
+    }
+    let problem = match crate::workitem::in_pr(state, id, &commit, &pr_head)? {
+        InPr::Yes => None,
+        InPr::Ahead => Some(format!(
+            "{}, the version {} are on, has commits GitHub does not have yet (the worktree is \
+             ahead of the PR), so GitHub would not take them there. Push those commits first, \
+             or remove the drafts and write them again on {}, the PR's head on GitHub.",
+            short(&commit),
+            ids(&lines),
+            short(&pr_head)
+        )),
+        InPr::No => Some(format!(
+            "{}, the version {} are on, is no longer part of the PR on GitHub (its history was \
+             rewritten, e.g. by a force-push), so GitHub would not take them there. Bring the \
+             review up to the PR's new version first (Update in the bar about GitHub's commits, \
+             or Reload in the Review tab), then remove them and write them again where they \
+             belong now (or ask the agent to move them).",
+            short(&commit),
+            ids(&lines)
+        )),
+    };
+    if let Some(problem) = problem {
+        return Ok(stopped(commit.clone(), vec![problem]));
+    }
     let paths = |old: bool| {
-        let mut paths: Vec<String> = drafts
+        let mut paths: Vec<String> = lines
             .iter()
-            .filter(|d| d.reply_to.is_none() && d.anchor.old() == old)
+            .filter(|d| d.anchor.old() == old)
             .map(|d| d.anchor.path.clone())
             .collect();
         paths.sort();
@@ -186,30 +356,37 @@ pub fn plan(
     let base = if ranges.old.is_empty() {
         String::new()
     } else {
-        crate::workitem::review_range(state, id)?.1
+        crate::workitem::base_at(state, id, &commit)?
     };
     Ok(classify(drafts, &commit, &base, &ranges))
 }
 
-/// What the Submit form shows before the review goes: how many drafts go where, and which.
+/// What the Submit form shows before the review goes: how many drafts go where, and which,
+/// or what stops them.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub line: usize,
-    pub folded: usize,
     pub replies: usize,
+    /// The commit the review goes on.
     pub commit: String,
+    /// The PR's head on GitHub: newer than `commit` when the author pushed since the drafts.
+    pub pr_head: String,
     pub drafts: Vec<i64>,
+    /// What stops the review, each saying what to do (see `Plan::problems`).
+    pub problems: Vec<String>,
 }
 
 pub fn preview(state: &AppState, id: i64) -> Result<Preview, String> {
     let p = plan(state, id, None, None)?;
+    let pr_head = crate::workitem::summary(&state.store.item(id)?)?.head_sha;
     Ok(Preview {
         line: p.line.len(),
-        folded: p.folded.len(),
         replies: p.replies.len(),
         drafts: p.drafts.iter().map(|d| d.id).collect(),
         commit: p.commit,
+        pr_head,
+        problems: p.problems,
     })
 }
 
@@ -219,13 +396,13 @@ pub fn preview(state: &AppState, id: i64) -> Result<Preview, String> {
 pub struct Submitted {
     pub url: String,
     pub line: usize,
-    pub folded: usize,
     pub replies: usize,
 }
 
 /// Submits item `id`'s drafts (`only` those, as the user's Submit form showed them; else all)
-/// to GitHub as a review of the PR at `commit` (else its head now), `summary` its text, and
-/// deletes them. Drafts of the agent's that the user submitted are noted for it (`by_agent`:
+/// to GitHub as a review (see `plan`; `commit`: the PR's head as the form showed it), `summary`
+/// its text, and deletes them. A draft GitHub would not take on its lines stops it: the error
+/// names each and says what to do. Drafts of the agent's that the user submitted are noted for it (`by_agent`:
 /// it submitted them itself, and its tool's answer says so).
 pub fn submit(
     state: &AppState,
@@ -237,7 +414,11 @@ pub fn submit(
     by_agent: bool,
 ) -> Result<Submitted, String> {
     let plan = plan(state, id, only, commit)?;
-    let body = review_body(summary, &plan.folded);
+    if !plan.problems.is_empty() {
+        let problems: Vec<String> = plan.problems.iter().map(|p| format!("- {p}")).collect();
+        return Err(format!("Not submitted to GitHub:\n{}", problems.join("\n")));
+    }
+    let body = summary.trim().to_owned();
     if event == "REQUEST_CHANGES"
         && body.is_empty()
         && plan.line.is_empty()
@@ -270,7 +451,6 @@ pub fn submit(
     Ok(Submitted {
         url,
         line: plan.line.len(),
-        folded: plan.folded.len(),
         replies: plan.replies.len(),
     })
 }
@@ -428,9 +608,10 @@ when it is several.";
         {
             "name": SUBMIT_TOOL,
             "description": "Submits the review to GitHub, for everyone to see: every draft (the \
-    user's and yours) goes, line comments where GitHub takes them, the others listed in the \
-    review's text, replies in their threads; then they are no longer drafts. Only when the user \
-    asks you to submit the review; they are asked to allow it.",
+    user's and yours) goes as a line comment, replies in their threads; then they are no longer \
+    drafts. A draft GitHub would not take on its lines (not in the PR's diff, or on another \
+    version of the PR than the other drafts) stops the review, and the error says what to do. \
+    Only when the user asks you to submit the review; they are asked to allow it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -606,12 +787,11 @@ pub fn call(
             };
             let done = submit(state, id, &event, &summary, None, None, true)?;
             return Ok(format!(
-                "Submitted the review to GitHub, {}: {} line comment{}, {} in its text, {} \
-                 repl{} in threads ({}). Its drafts are gone.",
+                "Submitted the review to GitHub, {}: {} line comment{}, {} repl{} in threads \
+                 ({}). Its drafts are gone.",
                 event_words(&event),
                 done.line,
                 if done.line == 1 { "" } else { "s" },
-                done.folded,
                 done.replies,
                 if done.replies == 1 { "y" } else { "ies" },
                 done.url
@@ -783,27 +963,21 @@ fn thread_anchor(state: &AppState, id: i64, dir: &Path, t: &crate::github::Threa
     }
 }
 
-/// Why a draft would not become a line comment on GitHub (empty when it would): GitHub takes
-/// those on the PR's head only, and only on lines of its diff (see `workitem::comment_ranges`).
+/// What stands in the way of a draft becoming a line comment on GitHub, or what to know about
+/// it (empty when nothing): GitHub takes a review's line comments on one commit, and only on
+/// lines of the PR's diff there (see `review_commit`, `workitem::comment_ranges`).
 fn note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
     let rev = at.rev.as_deref().unwrap_or_default();
+    if at.old() {
+        return old_note(state, id, at);
+    }
     let pr_head = state
         .store
         .item(id)
         .and_then(|item| crate::workitem::summary(&item))
         .map(|s| s.head_sha)
         .unwrap_or_default();
-    if at.old() {
-        return old_note(state, id, at, &pr_head);
-    }
-    if rev != pr_head {
-        return format!(
-            " Note: the worktree's HEAD ({}) is not the PR's head on GitHub, which line comments \
-             must be on: unless that changes before the user submits, this one goes into the \
-             review's text.",
-            &rev[..rev.len().min(8)]
-        );
-    }
+    let mut notes = String::new();
     let ranges =
         crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), rev, false);
     let on_diff = ranges.is_ok_and(|r| {
@@ -811,21 +985,69 @@ fn note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
             .flat_map(|(_, ranges)| ranges)
             .any(|&(first, last)| first <= at.from_line && at.to_line <= last)
     });
-    if on_diff {
-        String::new()
-    } else {
-        " Note: these lines are not all in one hunk of the PR's diff (changed lines and the 3 \
-         around them), so GitHub would not take it as a line comment: it goes into the \
-         review's text unless you move it."
-            .into()
+    if !on_diff {
+        notes.push_str(
+            " Note: these lines are not all in one hunk of the PR's diff (changed lines and the \
+             3 around them), so GitHub would not take it as a line comment: the review cannot \
+             go with it until you move it.",
+        );
     }
+    let elsewhere: Vec<ReviewDraft> = state
+        .store
+        .drafts(id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.reply_to.is_none() && !d.anchor.old() && d.anchor.rev.as_deref() != Some(rev))
+        .collect();
+    if let Some(other) = elsewhere.first() {
+        let them = if elsewhere.len() == 1 {
+            "it is"
+        } else {
+            "they are"
+        };
+        notes.push_str(&format!(
+            " Note: {} {} on another version of the PR ({}), and a review goes on one: it \
+             cannot go until {them} written again on {} (the worktree's HEAD).",
+            ids(&elsewhere.iter().collect::<Vec<_>>()),
+            if elsewhere.len() == 1 { "is" } else { "are" },
+            short(other.anchor.rev.as_deref().unwrap_or("uncommitted changes")),
+            short(rev)
+        ));
+    }
+    if !pr_head.is_empty() && rev != pr_head {
+        let behind = crate::workitem::review_range(state, id).is_ok_and(|(dir, _, _)| {
+            crate::git::commit_exists(&dir, &pr_head)
+                && crate::git::is_ancestor(&dir, rev, &pr_head)
+        });
+        notes.push_str(&match behind {
+            true => format!(
+                " Note: the PR has newer commits on GitHub ({}) than the worktree's HEAD ({}), \
+                 where this draft is. The review goes on {}, and GitHub marks the comment \
+                 outdated if those commits changed these lines.",
+                short(&pr_head),
+                short(rev),
+                short(rev)
+            ),
+            false => format!(
+                " Note: the worktree's HEAD ({}), where this draft is, is not part of the PR on \
+                 GitHub (its head is {}), so GitHub would not take it there: the review cannot \
+                 go with it until it is written again on a commit of the PR.",
+                short(rev),
+                short(&pr_head)
+            ),
+        });
+    }
+    notes
 }
 
 /// `note` for lines of the version before the change: GitHub takes them as LEFT comments in the
-/// hunks of the PR's diff at its head, numbered as at its base.
-fn old_note(state: &AppState, id: i64, at: &DraftAnchor, pr_head: &str) -> String {
+/// hunks of the PR's diff, numbered as at its base.
+fn old_note(state: &AppState, id: i64, at: &DraftAnchor) -> String {
+    let Ok((_, _, head)) = crate::workitem::review_range(state, id) else {
+        return String::new();
+    };
     let ranges =
-        crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), pr_head, true);
+        crate::workitem::comment_ranges(state, id, std::slice::from_ref(&at.path), &head, true);
     let on_diff = ranges.is_ok_and(|r| {
         r.iter()
             .flat_map(|(_, ranges)| ranges)
@@ -835,8 +1057,8 @@ fn old_note(state: &AppState, id: i64, at: &DraftAnchor, pr_head: &str) -> Strin
         String::new()
     } else {
         " Note: these lines are not all in one hunk of the PR's diff on the old side (deleted \
-         lines and the 3 around them), so GitHub would not take it as a line comment: it goes \
-         into the review's text unless you move it."
+         lines and the 3 around them), so GitHub would not take it as a line comment: the \
+         review cannot go with it until you move it."
             .into()
     }
 }
@@ -1136,10 +1358,30 @@ mod tests {
                 line(21, Some(20), "LEFT")
             ]
         );
-        assert_eq!(
-            plan.folded.iter().map(|d| d.id).collect::<Vec<_>>(),
-            [3, 4, 5, 6, 8, 10],
-            "another version, outside a hunk, a file not in the diff (on either side)"
+        let problems: Vec<&str> = plan.problems.iter().map(String::as_str).collect();
+        assert_eq!(problems.len(), 6, "{problems:#?}");
+        let about = |id: &str, says: &str| {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.starts_with(id) && p.contains(says)),
+                "{id}: {says}\n{problems:#?}"
+            )
+        };
+        about("#3 on A.java:10", "is on uncommitted changes, not on head");
+        about("#4 on A.java:10", "is on older, not on head");
+        about(
+            "#5 on A.java:11–14",
+            "is not on a changed line or within 3 lines of one",
+        );
+        about("#6 on B.java:3", "in a file this PR does not change");
+        about(
+            "#8 on A.java:10 (before the change)",
+            "is not on a deleted line or within 3 lines of one",
+        );
+        about(
+            "#10 on A.java:21 (before the change)",
+            "as it was at head, but the PR's diff at head starts at base",
         );
         assert_eq!(
             plan.replies,
@@ -1149,15 +1391,62 @@ mod tests {
             }]
         );
         assert_eq!(plan.drafts.len(), 10);
+    }
+
+    #[test]
+    fn a_review_goes_on_the_commit_its_drafts_were_written_on() {
+        let on = |id, rev: Option<&str>| draft(id, 10, 10, rev, "user");
+        let old = |id| {
+            let mut d = draft(id, 10, 10, Some("base"), "user");
+            d.anchor.side = "old".into();
+            d
+        };
+        let mut reply = on(9, Some("elsewhere"));
+        reply.reply_to = Some(ThreadRef {
+            thread: "PRRT_1".into(),
+            author: "bob".into(),
+            text: "Why?".into(),
+        });
+        let commit = |drafts: &[ReviewDraft]| review_commit(drafts, "shown", "github");
+
+        // The one its drafts are on, though the author pushed since (replies go anywhere).
         assert_eq!(
-            review_body("", &[old(8, 10, 10, "base")]),
-            "- `A.java:10` (before the change) — fix"
+            commit(&[
+                on(1, Some("older")),
+                on(2, Some("older")),
+                old(3),
+                reply.clone()
+            ]),
+            Ok("older".to_owned())
         );
+        // Only the version before the change: the head the Review tab shows.
+        assert_eq!(commit(&[old(3)]), Ok("shown".to_owned()));
+        // No line drafts: the PR's head.
+        assert_eq!(commit(&[reply]), Ok("github".to_owned()));
+        assert_eq!(commit(&[]), Ok("github".to_owned()));
+
+        // On several commits: those not on the shown one are to be written again there.
+        let problems = commit(&[
+            on(1, Some("older")),
+            on(2, Some("shown")),
+            on(3, Some("older")),
+        ])
+        .unwrap_err();
         assert_eq!(
-            review_body("Looks good", &[draft(1, 3, 4, None, "user")]),
-            "Looks good\n\n- `A.java:3-4` — fix"
+            problems,
+            [
+                "The drafts are on different versions of the PR (#1 and #3 on older; #2 on shown), \
+              and a review goes on one. Remove #1 and #3 and write them again on shown, the \
+              version the Review tab shows (or ask the agent to move them)."
+            ]
         );
-        assert_eq!(review_body("  ", &[]), "");
+        // On uncommitted changes.
+        let problems = commit(&[on(4, None), on(5, Some("shown"))]).unwrap_err();
+        assert!(
+            problems.len() == 1
+                && problems[0].starts_with("#4 on A.java:10 is on uncommitted changes"),
+            "{problems:#?}"
+        );
     }
 
     #[test]
@@ -1189,7 +1478,10 @@ mod tests {
 
         // The user submits both: on GitHub, gone here, and noted for the agent.
         let plan = preview(&app.state, id).unwrap();
-        assert_eq!((plan.line, plan.folded, plan.drafts.len()), (2, 0, 2));
+        assert_eq!(
+            (plan.line, plan.problems.len(), plan.drafts.len()),
+            (2, 0, 2)
+        );
         let done = submit(
             &app.state,
             id,
@@ -1268,8 +1560,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            answer.starts_with("Submitted the review to GitHub, commenting: 1 line comment, 0 in its text, 0 replies in threads")
-                && !answer.contains("Note from Ariekei"),
+            answer.starts_with(
+                "Submitted the review to GitHub, commenting: 1 line comment, 0 replies in threads"
+            ) && !answer.contains("Note from Ariekei"),
             "{answer}"
         );
         let posted = &app.writes()[before];
@@ -1359,7 +1652,129 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(10, "LEFT", "It was needed.")]
         );
-        assert_eq!((plan.folded.len(), plan.replies.len()), (1, 1));
+        // The one far from what the PR deletes stops the review, with what to do.
+        assert_eq!(plan.replies.len(), 1);
+        assert!(
+            plan.problems.len() == 1
+                && plan.problems[0]
+                    .contains("on long.txt:1 (before the change) is not on a deleted line"),
+            "{:#?}",
+            plan.problems
+        );
+    }
+
+    #[test]
+    fn drafts_stay_on_their_lines_when_the_author_pushes_and_stop_the_review_after_a_rewrite() {
+        let app = TestApp::new();
+        let (id, wt) = app.pr_with_worktree(5, "feature");
+        let up = &app.upstream;
+        let git = crate::testkit::git;
+        git(up, &["update-ref", "refs/pull/5/head", "feature"]);
+        let written_on = git(&wt, &["rev-parse", "HEAD"]);
+        let at = DraftAnchor {
+            path: "b.txt".into(),
+            from_line: 1,
+            to_line: 1,
+            code: "mine".into(),
+            rev: Some(written_on.clone()),
+            side: "new".into(),
+        };
+        let first = add(&app.state, id, &at, "Why mine?").unwrap();
+
+        // The author pushes before the user submits; the worktree stays where it was.
+        app.push_to("feature", &[("c.txt", "bob's\n")], "bob");
+        git(up, &["update-ref", "refs/pull/5/head", "feature"]);
+        app.poll().unwrap();
+        let pushed = crate::workitem::summary(&app.item(5)).unwrap().head_sha;
+        assert_ne!(pushed, written_on);
+        let preview = preview(&app.state, id).unwrap();
+        assert_eq!(
+            (
+                preview.line,
+                preview.problems.len(),
+                preview.commit.as_str(),
+                preview.pr_head.as_str()
+            ),
+            (1, 0, written_on.as_str(), pushed.as_str()),
+            "on the commit the draft was written on, not folded"
+        );
+        submit(
+            &app.state,
+            id,
+            "REQUEST_CHANGES",
+            "",
+            Some(&preview.drafts),
+            Some(&preview.commit),
+            false,
+        )
+        .unwrap();
+        let review = app
+            .writes()
+            .into_iter()
+            .rfind(|w| w["post"] == "repos/owner/proj/pulls/5/reviews")
+            .unwrap();
+        assert_eq!(review["body"]["commit_id"], written_on.as_str());
+        assert_eq!(review["body"]["body"], "");
+        assert_eq!(review["body"]["comments"][0]["path"], "b.txt");
+        assert!(
+            app.state
+                .store
+                .drafts(id)
+                .unwrap()
+                .iter()
+                .all(|d| d.id != first)
+        );
+
+        // The author rewrites the PR's history: the draft's commit is no longer part of it.
+        add(&app.state, id, &at, "Still mine?").unwrap();
+        git(up, &["branch", "-f", "feature", "main"]);
+        app.push_to("feature", &[("b.txt", "rewritten\n")], "bob");
+        git(up, &["update-ref", "refs/pull/5/head", "feature"]);
+        app.poll().unwrap();
+        let before = app.writes().len();
+        let stopped = submit(&app.state, id, "COMMENT", "", None, None, false).unwrap_err();
+        assert!(
+            stopped.starts_with("Not submitted to GitHub:\n- ")
+                && stopped.contains("is no longer part of the PR on GitHub")
+                && stopped.contains("write them again"),
+            "{stopped}"
+        );
+        assert_eq!(app.writes().len(), before, "nothing went to GitHub");
+        assert_eq!(
+            app.state.store.drafts(id).unwrap().len(),
+            1,
+            "the draft stays"
+        );
+    }
+
+    #[test]
+    fn drafts_on_commits_not_pushed_yet_stop_the_review() {
+        let app = TestApp::new();
+        let (id, wt) = app.pr_with_worktree(5, "feature");
+        crate::testkit::git(
+            &app.upstream,
+            &["update-ref", "refs/pull/5/head", "feature"],
+        );
+        write(&wt.join("b.txt"), "mine, again\n");
+        commit(&wt, "Not pushed", "me");
+        let at = DraftAnchor {
+            path: "b.txt".into(),
+            from_line: 1,
+            to_line: 1,
+            code: "mine, again".into(),
+            rev: Some(crate::testkit::git(&wt, &["rev-parse", "HEAD"])),
+            side: "new".into(),
+        };
+        add(&app.state, id, &at, "Again?").unwrap();
+        let plan = plan(&app.state, id, None, None).unwrap();
+        assert!(
+            plan.line.is_empty()
+                && plan.problems.len() == 1
+                && plan.problems[0].contains("has commits GitHub does not have yet")
+                && plan.problems[0].contains("Push those commits first"),
+            "{:#?}",
+            plan.problems
+        );
     }
 
     #[test]
@@ -1390,9 +1805,14 @@ mod tests {
         assert!(!add(17).contains("Note"));
         assert!(add(2).contains("not all in one hunk of the PR's diff"));
 
-        // Not on the PR's head.
+        // On a commit GitHub does not have.
         write(&wt.join("long.txt"), "local\n");
         commit(&wt, "Local only", "me");
-        assert!(add(1).contains("is not the PR's head on GitHub"));
+        let said = add(1);
+        assert!(
+            said.contains("is not part of the PR on GitHub")
+                && said.contains("are on another version of the PR"),
+            "{said}"
+        );
     }
 }

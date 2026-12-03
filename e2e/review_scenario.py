@@ -8,8 +8,8 @@ records every write instead of sending it. Covers: Inbox sections (Assigned, App
 Review requested, My PRs, Reviewed, Open), browsing open PRs and issues (Ctrl+K) to add them
 to Open, starring and removing, opening another author's PR, Overview (sanitized description),
 Comments (resolve, reply, new comment), reviewing without a worktree ("All changes vs
-main" from refs/pull/N/head), draft comments, Submit to GitHub (line comment inside the
-PR diff, the other one folded into the body), a push showing up in the review, new comments
+main" from refs/pull/N/head), draft comments, Submit to GitHub (a draft off the PR diff stops it and says what to do,
+never folded into the body; removed, the line comment goes), a push showing up in the review, new comments
 marked and their thread first, an item opening on the tab it was left on (also one picked just
 before leaving it), a conversation GitHub fails to give (shown as last given, with a bar), no
 approving your own PR, the agent (e2e/fake_claude.py) mapping another author's change as it
@@ -406,7 +406,19 @@ try:
     s.wait(".submit", timeout=10)
     s.js("document.querySelector(\"[data-event='REQUEST_CHANGES']\").click()")
     s.type(s.wait(".submit textarea"), "A couple of things.")
-    s.wait_js("return !!document.querySelector('[data-preview]')", timeout=10)
+    # The draft off the PR's diff is not folded into the body: it stops the review, and the form
+    # says which draft and what to do.
+    problems = eventually("the draft off the diff stops the review", lambda: s.js("const p = document.querySelector('[data-problems]'); return p && p.textContent.replace(/\\s+/g, ' ').trim()"),
+                          lambda v: bool(v), timeout=10)
+    print("[submit] problems:", problems)
+    contains("it names the draft", problems, "a.txt:1 is not on a changed line")
+    contains("and says what to do", problems, "Remove it and comment on the changed lines it is about")
+    check("Submit waits until it is fixed", s.js("return document.querySelector('[data-send-review]').disabled"))
+    s.screenshot(os.path.join(shots, "r3-submit-problem.png"))
+    s.js("""const row = [...document.querySelectorAll('[data-drafts] li')].find(l => l.querySelector('code').textContent.endsWith(':1'));
+            row.querySelector('button[aria-label="Remove draft"]').click();""")
+    eventually("removed, the form lets the review go", lambda: s.js("return !document.querySelector('[data-problems]') && !!document.querySelector('[data-preview]') && !document.querySelector('[data-send-review]').disabled"),
+               lambda v: v, timeout=10)
     print("[submit] preview:", s.js("return document.querySelector('[data-preview]').textContent.trim()"))
     s.screenshot(os.path.join(shots, "r3-submit.png"))
     dom_click(s, "[data-send-review]")
@@ -419,7 +431,7 @@ try:
     equal("review event", body["event"], "REQUEST_CHANGES")
     equal("review commit", body["commit_id"], sha43)
     equal("line comments", [(c["path"], c["line"]) for c in body["comments"]], [("a.txt", 10)])
-    contains("the comment outside the PR diff goes to the body", body["body"], "a.txt:1")
+    equal("the body is the summary only", body["body"], "A couple of things.")
 
     # More room for the diff: collapse the Inbox, the commit list and the side panel.
     width = lambda css: s.js("return Math.round(document.querySelector(arguments[0]).getBoundingClientRect().width)", css)

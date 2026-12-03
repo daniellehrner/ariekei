@@ -19,7 +19,7 @@ D-Bus; to choose the theme, point D-Bus nowhere and set it in a GTK settings fil
   E2E_WEBDRIVER=http://127.0.0.1:4444 python3 -I e2e/gallery.py <app> <work> [light|dark] [1440x900] [screen,...]
 
 Screens: connect, empty (nothing selected yet), overview, menu, repo-remove (its confirm), comments, collapsed, waiting, terminal, review,
-scope-menu, selection, drafts, submit, code-menu, ask-agent, drafts-old (a comment on a deleted line,
+scope-menu, selection, drafts, submit, submit-problem (a draft off the PR's diff stops the review), code-menu, ask-agent, drafts-old (a comment on a deleted line,
 side by side and unified), shortcuts, review-hidden, impact-empty
 (someone else's PR before it has an agent), impact (the map its agent makes as it starts), notice-arriving,
 notices, inbox (every section, one item starred), browse, poll-error (GitHub out of reach on a
@@ -234,7 +234,7 @@ try:
         s.wait(".inbox.collapsed", timeout=10)
         shot(s, "collapsed")
         s.js("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true }))")
-    if need("review", "scope-menu", "change-end", "selection", "drafts", "submit", "code-menu", "ask-agent", "drafts-old", "shortcuts", "review-hidden"):
+    if need("review", "scope-menu", "change-end", "selection", "drafts", "submit", "submit-problem", "code-menu", "ask-agent", "drafts-old", "shortcuts", "review-hidden"):
         tab(s, "Review")
         s.wait("[data-file]", timeout=60)
         shot(s, "review")
@@ -270,6 +270,23 @@ try:
             click(s, "[data-open-submit]")
             s.wait("[data-submit]", timeout=30)
             shot(s, "submit")
+        if need("submit-problem"):
+            # A draft off the PR's diff: the form names it and says what to do, and Submit waits.
+            s.js("[...document.querySelectorAll('[data-submit] button')].find((b) => b.textContent.trim() === 'Cancel')?.click()")
+            click(s, "[data-file$='SnapSyncState.java']")
+            s.wait_js("return [...document.querySelectorAll('.diff .cm-content')].at(-1)?.textContent.includes('field29')", timeout=30)
+            s.js("""const el = [...document.querySelectorAll('.diff .cm-content')].at(-1);
+              const view = el && (el.cmView?.rootView?.view ?? el.cmTile?.root?.view ?? el.cmView?.view);
+              const doc = view.state.doc; view.dispatch({ selection: { anchor: doc.line(20).from, head: doc.line(20).to }, scrollIntoView: true });""")
+            s.type(s.wait("[data-composer] input"), "Should field17 be final too?")
+            click(s, "[data-add-comment]")
+            s.wait_js("return [...document.querySelectorAll('[data-drafts] li code')].some((c) => c.textContent.endsWith(':20'))", timeout=15)
+            click(s, "[data-open-submit]")
+            s.wait("[data-problems]", timeout=30)
+            shot(s, "submit-problem")
+            s.js("""[...document.querySelectorAll('[data-drafts] li')].find((l) => l.querySelector('code').textContent.endsWith(':20'))
+              ?.querySelector('button[aria-label="Remove draft"]').click();""")
+            s.wait_js("return ![...document.querySelectorAll('[data-drafts] li code')].some((c) => c.textContent.endsWith(':20'))", timeout=15)
         if need("code-menu", "ask-agent"):
             # Without the submit panel, which leaves little room for the diff in a small window.
             s.js("[...document.querySelectorAll('[data-submit] button')].find((b) => b.textContent.trim() === 'Cancel')?.click()")

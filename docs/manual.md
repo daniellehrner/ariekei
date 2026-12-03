@@ -454,10 +454,24 @@ Everything of your review is in the dock under the diff.
      Ariekei says so.
    - **Submit to GitHub…** opens a panel above it with an optional **Summary** and the event
      **Comment**, **Approve** or **Request changes** (only **Comment** on your own PR). The
-     form tells you which drafts become line comments (lines in the PR's diff at its head
-     commit) and which go into the review text instead. **Submit to GitHub** sends it.
-     The review is of the head commit you reviewed: if the author pushed meanwhile, the line
-     comments still land on the lines you commented on.
+     form counts the line comments and replies. **Submit to GitHub** sends it. The review goes
+     on the commit your drafts were written on: if the author pushed meanwhile, the line
+     comments still land on the lines you commented on, and GitHub marks those on lines the
+     author changed since as outdated (the form says so).
+   - Every draft goes onto its lines, never into the review text. When GitHub would not take
+     one there, the form lists it under **Not ready for GitHub**, says what to do, and
+     **Submit to GitHub** waits until it is fixed:
+     - **not on a changed line or within 3 lines of one** (or in a file the PR does not
+       change): remove it and comment on the changed lines it is about, or say it in the
+       **Summary**;
+     - **on uncommitted changes** in the worktree: commit them, or write it again on the PR's
+       last commit (pick it in the scope);
+     - **on different versions of the PR** (some drafts from before an update, some after):
+       write the older ones again on the version the Review tab shows, or ask the agent to move
+       them;
+     - **no longer part of the PR** (the author force-pushed): bring the review up to the new
+       version (**Update** in the bar about GitHub's commits, or **Reload**), then write the
+       drafts again where they belong now.
 
 With no drafts, **Review on GitHub…** submits a review with just a summary and event, e.g. an
 approval.
@@ -469,7 +483,9 @@ When you review someone else's PR, ask its agent in the Terminal to review it (f
 than only into its answer, and its cards appear in the diff as it goes, beside yours: a copper
 **Agent** card, its lines marked with a copper circle in the gutter. Ariekei's reply to each
 draft tells the agent when GitHub would not take it as a line comment (outside the diff's hunks,
-or its worktree is not at the PR's head), so it can move it.
+on another version than its other drafts, or on a commit the PR on GitHub does not have), so it
+can move it. If the agent submits the review itself and a draft is in the way, nothing is posted
+and it is told which draft and why.
 
 The agent can also answer in a thread another reviewer started (it knows the unresolved threads
 from its context, and can list them all). Such a reply shows at the thread's line, its card
@@ -493,7 +509,8 @@ the diff it says **outdated thread**, and clicking it opens its thread in Commen
   its Terminal (the bar under the header says so).
 
 A draft on an older version of the file (the author pushed since) says which commit it was
-made on, and goes into the review text rather than onto a line.
+made on. It still goes onto its lines, on that commit; see **Submit to GitHub…** above for what
+stops a review instead.
 
 The agent comments on lines the PR deletes too (`side: "old"`, numbered as in the file before
 the change), and its replies in threads on deleted lines are on that side; they show as yours

@@ -202,6 +202,15 @@
     } catch (e) {
       error = String(e);
     }
+    // The open Submit form says what goes and what stops it: removing or moving a draft that
+    // stopped it lets the review go.
+    if (submitting && !busy) {
+      try {
+        preview = await api.reviewPlan(id);
+      } catch (e) {
+        error = String(e);
+      }
+    }
   }
   $effect(() => {
     void id;
@@ -1242,14 +1251,23 @@
       </div>
     </div>
     {#if review?.own}<p class="own">Your own PR: you can only comment.</p>{/if}
-    {#if preview}
+    {#if preview?.problems.length}
+      <!-- Nothing is put into the review's text instead: each problem says what to do. -->
+      <div class="problems" role="alert" data-problems>
+        <span class="problems-head"><Icon name="error" size={14} />Not ready for GitHub</span>
+        <ul>{#each preview.problems as problem}<li>{problem}</li>{/each}</ul>
+      </div>
+    {:else if preview}
       <p class="preview" data-preview>
-        {preview.line} as line comment{preview.line === 1 ? "" : "s"} on the PR diff{#if preview.replies}; {preview.replies} as repl{preview.replies === 1 ? "y" : "ies"} in {preview.replies === 1 ? "its thread" : "their threads"}{/if}{#if preview.folded}; {preview.folded} in the review text (not on lines of the PR diff at its head commit){/if}.
+        {preview.line} as line comment{preview.line === 1 ? "" : "s"} on the PR diff{#if preview.replies}; {preview.replies} as repl{preview.replies === 1 ? "y" : "ies"} in {preview.replies === 1 ? "its thread" : "their threads"}{/if}.
+        {#if preview.line && preview.commit !== preview.prHead}
+          On {preview.commit.slice(0, 8)}, the version they were written on: the PR has newer commits on GitHub, and GitHub marks comments on lines changed since as outdated.
+        {/if}
       </p>
     {/if}
     <div class="submit-actions">
       <Button type="button" size="sm" variant="quiet" onclick={() => (submitting = false)}>Cancel</Button>
-      <Button type="submit" size="sm" variant="gh" mark="gh" loading={busy} disabled={!preview} data-send-review>Submit to GitHub</Button>
+      <Button type="submit" size="sm" variant="gh" mark="gh" loading={busy} disabled={!preview || preview.problems.length > 0} data-send-review>Submit to GitHub</Button>
     </div>
   </form>
 {/snippet}
@@ -1315,6 +1333,8 @@
   .note a { font-weight: var(--fw-medium); text-decoration: none; padding: 0 var(--sp-4); }
   .note.bad { background: var(--bad-bg); }
   .note.bad > :global(svg) { color: var(--bad); }
+  /* A submit that GitHub refused, or that drafts stopped, lists one thing per line. */
+  .note.bad .grow { white-space: pre-line; }
 
   .body { flex: 1; display: flex; min-height: 0; }
 
@@ -1430,5 +1450,9 @@
   }
   .seg button.on { background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow-1), inset 0 0 0 1px var(--border); }
   .own, .preview { margin: 0; color: var(--text-muted); }
+  .problems { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4); border-radius: var(--r-md); background: var(--bad-bg); }
+  .problems-head { display: flex; align-items: center; gap: var(--sp-2); font-weight: var(--fw-semibold); }
+  .problems-head > :global(svg) { flex: none; color: var(--bad); }
+  .problems ul { margin: 0; padding-left: var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-2); }
   .submit-actions { display: flex; justify-content: flex-end; gap: var(--sp-3); }
 </style>

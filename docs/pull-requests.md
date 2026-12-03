@@ -58,8 +58,11 @@ tasks and cleanup: [lifecycle.md](lifecycle.md). The review view in detail:
   review comments there too (its context and Ariekei's MCP tools tell it how), and replies in
   existing threads, which you edit, delete or send back to it with a prompt. **Send to agent** delivers your drafts on your own
   work as one message (with a worktree). **Submit to GitHub…** sends them as a review (Comment, or Approve / Request changes
-  on others' PRs): drafts on lines of the PR diff at its head commit become line comments, the
-  others are listed in the review text, and the panel says which is which. Replies go into
+  on others' PRs): each draft becomes a line comment, on the commit it was written on (GitHub
+  carries it to a newer head, outdated if the author changed those lines). A draft GitHub would
+  not take there (off the PR's diff, on uncommitted changes, on another commit than the other
+  drafts, or on a commit a force-push dropped) stops the review: the panel names it and says what
+  to do, and nothing goes into the review text instead. Replies go into
   their threads as part of the review: it is made pending, the replies are added to it
   (GraphQL `addPullRequestReviewThreadReply`), then it is submitted; if a step fails, the
   pending review is deleted and nothing is posted.

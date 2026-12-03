@@ -141,9 +141,10 @@ conversation timeline (comments and reviews with their state) and a new-comment 
   gutters, selection, search) for both themes; the editor's chrome is ours to style.
 - **Draft comments** under the diff: a list "a.txt:10 Name this better." with remove; actions
   **Send to the agent** and **Submit to GitHub…**. The submit panel: summary textarea, event
-  Comment / Approve / Request changes (no approve on your own PR), a preview "1 as line comment
-  on the PR diff; 1 in the review text (not on lines of the PR diff at its head commit)",
-  Cancel / Submit to GitHub. Without drafts: a quiet "Review on GitHub…".
+  Comment / Approve / Request changes (no approve on your own PR), a preview "2 as line comments
+  on the PR diff", or a "Not ready for GitHub" list naming each draft GitHub would not take and
+  what to do (Submit disabled until fixed), Cancel / Submit to GitHub. Without drafts: a quiet
+  "Review on GitHub…".
 - **Shortcut overlay** (`?`): n/p next/previous change, ]/[ next/previous file, r reviewed +
   next, u unified, w whitespace, ? shortcuts.
 - Reviewing someone else's PR works without a worktree (read-only diff, "Fetching the PR

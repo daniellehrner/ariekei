@@ -1305,6 +1305,8 @@ struct Review {
     head: String,
     base: String,
     base_ref: String,
+    /// The base branch as the clone tracks it (`<remote>/<branch>`).
+    tracking: String,
     worktree: bool,
 }
 
@@ -1347,6 +1349,7 @@ fn review(state: &AppState, id: i64) -> Result<Review, String> {
         head,
         base,
         base_ref,
+        tracking,
     })
 }
 
@@ -1356,6 +1359,61 @@ fn review(state: &AppState, id: i64) -> Result<Review, String> {
 pub(crate) fn review_range(state: &AppState, id: i64) -> Result<(PathBuf, String, String), String> {
     let r = review(state, id)?;
     Ok((r.dir, r.base, r.head))
+}
+
+/// Where the PR's diff at `commit` starts, as the clone has it: where `commit`'s history meets
+/// the base branch (the review's base when `commit` is the head it shows).
+pub(crate) fn base_at(state: &AppState, id: i64, commit: &str) -> Result<String, String> {
+    let r = review(state, id)?;
+    match commit == r.head {
+        true => Ok(r.base),
+        false => git::merge_base(&r.dir, commit, &r.tracking),
+    }
+}
+
+/// Whether GitHub has a commit as part of a PR (`in_pr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InPr {
+    /// The PR's head, or one of its ancestors: the author may have pushed since.
+    Yes,
+    /// Built on the PR's head with commits GitHub does not have yet (not pushed).
+    Ahead,
+    /// Not in the PR's history: it was rewritten (e.g. a force-push), or the commit has
+    /// commits of its own beside the author's newer ones.
+    No,
+}
+
+/// Whether `commit` is part of the PR whose head on GitHub is `pr_head` (see `InPr`). Fetches
+/// GitHub's head first when the clone lacks it.
+pub(crate) fn in_pr(
+    state: &AppState,
+    id: i64,
+    commit: &str,
+    pr_head: &str,
+) -> Result<InPr, String> {
+    if commit == pr_head {
+        return Ok(InPr::Yes);
+    }
+    let (item, repo) = item_repo(state, id)?;
+    let r = review(state, id)?;
+    if !git::commit_exists(&r.dir, pr_head) {
+        worktree::fetch_pr_head(&repo, item.number, &r.base_ref).map_err(|e| {
+            format!("Could not fetch the PR's head from GitHub to check the review against it: {e}")
+        })?;
+        if !git::commit_exists(&r.dir, pr_head) {
+            return Err(
+                "The PR changed on GitHub since Ariekei last looked: reload the review, then submit again."
+                    .into(),
+            );
+        }
+    }
+    Ok(if git::is_ancestor(&r.dir, commit, pr_head) {
+        InPr::Yes
+    } else if git::is_ancestor(&r.dir, pr_head, commit) {
+        InPr::Ahead
+    } else {
+        InPr::No
+    })
 }
 
 /// Fetches what the review of item `id` compares, when GitHub may have newer, and says whether
@@ -1533,9 +1591,15 @@ pub fn comment_ranges(
     let head = if git::commit_exists(&r.dir, commit) {
         commit.to_owned()
     } else {
-        r.head
+        r.head.clone()
     };
-    let renames = git::renames(&r.dir, &r.base, &head)?;
+    // The PR's diff at another commit (say, before the author merged the base branch in)
+    // starts where that commit's history meets the base branch.
+    let base = match head == r.head {
+        true => r.base.clone(),
+        false => git::merge_base(&r.dir, &head, &r.tracking)?,
+    };
+    let renames = git::renames(&r.dir, &base, &head)?;
     paths
         .iter()
         .map(|path| {
@@ -1545,7 +1609,7 @@ pub fn comment_ranges(
                 "--no-color",
                 "--no-ext-diff",
                 "-M",
-                &r.base,
+                &base,
                 &head,
                 "--",
                 path,
@@ -1567,11 +1631,11 @@ pub fn comment_ranges(
         .collect()
 }
 
-/// Submits a review on GitHub of the PR at `commit`, the head the review showed (empty: the
-/// PR's head now). `comments` must already be on lines of the PR diff at that commit (see
-/// `comment_ranges`); everything else belongs in `body`; `replies` go in existing threads.
-/// The author may have pushed since: against the newer head the comments' line numbers would
-/// point at other lines.
+/// Submits a review on GitHub of the PR at `commit` (empty: the PR's head now), the commit
+/// its line comments were written on: the author may have pushed since, and against the newer
+/// head their line numbers could point at other lines. GitHub carries them over to the newer
+/// head, and marks those on lines changed since as outdated. `comments` must be on lines of
+/// the PR's diff at `commit` (see `comment_ranges`); `replies` go in existing threads.
 pub fn submit_review(
     state: &AppState,
     id: i64,
